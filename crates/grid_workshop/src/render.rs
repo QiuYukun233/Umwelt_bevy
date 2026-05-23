@@ -7,12 +7,16 @@ use std::collections::HashMap;
 #[derive(Resource, Default)]
 pub struct CellEntities(pub HashMap<CellCoord, Entity>);
 
+#[derive(Resource, Default)]
+pub struct LayerPlaneEntities(pub HashMap<i32, Entity>);
+
 pub struct GridRenderPlugin;
 
 impl Plugin for GridRenderPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CellEntities>()
-            .add_systems(Update, sync_cell_entities);
+            .init_resource::<LayerPlaneEntities>()
+            .add_systems(Update, (sync_cell_entities, sync_layer_planes));
     }
 }
 
@@ -71,5 +75,57 @@ fn sync_cell_entities(
             ))
             .id();
         tracked.0.insert(coord, entity);
+    }
+}
+
+fn sync_layer_planes(
+    mut commands: Commands,
+    grid: Res<GridRes>,
+    mut tracked: ResMut<LayerPlaneEntities>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    use crate::core::coord::{CELL_PITCH, LAYER_PITCH};
+    use std::collections::HashSet;
+
+    let active_layers: HashSet<i32> =
+        grid.0.occupied_cells().map(|(c, _)| c.layer).collect();
+
+    // Despawn planes for layers with no cells
+    let removed: Vec<i32> = tracked
+        .0
+        .keys()
+        .filter(|l| !active_layers.contains(l))
+        .copied()
+        .collect();
+    for layer in removed {
+        if let Some(entity) = tracked.0.remove(&layer) {
+            commands.entity(entity).despawn();
+        }
+    }
+
+    // Spawn planes for new layers
+    for layer in active_layers {
+        if tracked.0.contains_key(&layer) {
+            continue;
+        }
+        let mesh = meshes.add(Plane3d::default().mesh().size(10.0 * CELL_PITCH, 10.0 * CELL_PITCH));
+        let material = materials.add(StandardMaterial {
+            base_color: Color::srgba(0.4, 0.4, 0.45, 0.18),
+            alpha_mode: AlphaMode::Blend,
+            ..default()
+        });
+        let entity = commands
+            .spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform::from_translation(Vec3::new(
+                    0.0,
+                    layer as f32 * LAYER_PITCH - 0.45,
+                    0.0,
+                )),
+            ))
+            .id();
+        tracked.0.insert(layer, entity);
     }
 }
