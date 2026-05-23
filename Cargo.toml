@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+bevy = { version = "0.15", default-features = false, features = ["bevy_render", "bevy_pbr", "bevy_gizmos", "bevy_winit", "tonemapping_luts", "ktx2", "zstd"] }
+glam = "0.29"

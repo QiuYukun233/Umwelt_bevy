@@ -1,0 +1,12 @@
+[package]
+name = "chem_field"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+bevy = { workspace = true }
+glam = { workspace = true }
+
+[dev-dependencies]
+approx = "0.5"
