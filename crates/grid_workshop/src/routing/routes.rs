@@ -223,6 +223,40 @@ impl Routes {
         impact
     }
 
+    /// Spec §3.3。**在 Grid 实际改 kind 后调用**(因为只关心 new_kind 的类型)。
+    pub fn on_neuron_kind_replaced(
+        &mut self,
+        coord: CellCoord,
+        old_kind: NeuronKind,
+        new_kind: NeuronKind,
+    ) -> KindReplaceImpact {
+        let mut impact = KindReplaceImpact::default();
+        if old_kind == NeuronKind::Modulator && new_kind != NeuronKind::Modulator {
+            let demote_targets: Vec<EdgeId> = self
+                .edges
+                .iter()
+                .filter_map(|(eid, e)| {
+                    if e.mod_source.map(|m| m.coord()) == Some(coord) {
+                        Some(*eid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for eid in demote_targets {
+                let edge = self.edges.get_mut(&eid).unwrap();
+                impact.demoted_plastic.push(DemoteRecord {
+                    edge: eid,
+                    was_plastic: edge.plastic,
+                    was_mod_source: edge.mod_source,
+                });
+                edge.plastic = false;
+                edge.mod_source = None;
+            }
+        }
+        impact
+    }
+
     /// 内部:某条边 tree 改变后,清掉它在两索引里的旧记录并按当前 tree 重建。
     fn reindex_edge(&mut self, eid: EdgeId) {
         // 先按 cell_to_edge 反查:把所有指向 eid 的 entry 删掉
@@ -351,18 +385,6 @@ impl Routes {
     }
 }
 
-// 让尚未在本任务用到的级联相关类型保留作为 routing 模块的公开 API。
-// Task 6 / 7 / 8 才会真正调用,这里保持 import 活着以免编译期把它们当未用警告。
-#[allow(dead_code)]
-const _: fn() = || {
-    let _ = std::marker::PhantomData::<(
-        NeuronRemovalImpact,
-        PrunedBranch,
-        DemoteRecord,
-        KindReplaceImpact,
-        PruneOutcome,
-    )>;
-};
 
 #[cfg(test)]
 mod tests {
@@ -688,5 +710,58 @@ mod tests {
             .place_edge(&grid, tree, 1.0, false, Some(PathEndpoint(c(0, 5, 0))))
             .unwrap_err();
         assert!(matches!(err, PlaceEdgeError::PlasticModSourceMismatch { plastic: false, has_mod_source: true }));
+    }
+
+    #[test]
+    fn replace_modulator_demotes_dependent_plastic_edges() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::Motor),
+            (c(0, 5, 0), NeuronKind::Modulator),
+        ]);
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let mut r = Routes::new();
+        let eid = r
+            .place_edge(&grid, tree, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
+            .unwrap();
+
+        let impact = r.on_neuron_kind_replaced(c(0, 5, 0), NeuronKind::Modulator, NeuronKind::InterExc);
+        assert_eq!(impact.demoted_plastic.len(), 1);
+        let d = &impact.demoted_plastic[0];
+        assert_eq!(d.edge, eid);
+        assert!(d.was_plastic);
+        let edge = r.get(eid).unwrap();
+        assert!(!edge.plastic);
+        assert!(edge.mod_source.is_none());
+    }
+
+    #[test]
+    fn replace_modulator_to_modulator_no_op() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::Motor),
+            (c(0, 5, 0), NeuronKind::Modulator),
+        ]);
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let mut r = Routes::new();
+        let eid = r
+            .place_edge(&grid, tree, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
+            .unwrap();
+        let impact = r.on_neuron_kind_replaced(c(0, 5, 0), NeuronKind::Modulator, NeuronKind::Modulator);
+        assert!(impact.demoted_plastic.is_empty());
+        assert!(r.get(eid).unwrap().plastic);
+    }
+
+    #[test]
+    fn replace_non_modulator_no_demote() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::Motor),
+        ]);
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let mut r = Routes::new();
+        r.place_edge(&grid, tree, 1.0, false, None).unwrap();
+        let impact = r.on_neuron_kind_replaced(c(0, 0, 0), NeuronKind::SensorOn, NeuronKind::InterExc);
+        assert!(impact.demoted_plastic.is_empty());
     }
 }
