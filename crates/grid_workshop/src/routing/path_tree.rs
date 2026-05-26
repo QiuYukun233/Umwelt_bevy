@@ -198,6 +198,35 @@ impl PathTree {
         !self.parent.contains(&Some(i))
     }
 
+    /// 同层 ↔ 跨层步长不同(spec §3.1)。pathlen 单位是 μm,不是 cell 数。
+    pub fn pathlen_total_um(&self) -> f32 {
+        let mut total = 0.0;
+        for (i, parent) in self.parent.iter().enumerate() {
+            if let Some(p) = parent {
+                total += segment_length_um(self.cells[*p as usize], self.cells[i]);
+            }
+        }
+        total
+    }
+
+    /// 从 root 沿 parent 链走到 `leaf` 的累计长度。
+    pub fn pathlen_to_leaf_um(&self, leaf: u16) -> f32 {
+        let mut total = 0.0;
+        let mut cursor = leaf;
+        loop {
+            match self.parent[cursor as usize] {
+                None => return total,
+                Some(p) => {
+                    total += segment_length_um(
+                        self.cells[p as usize],
+                        self.cells[cursor as usize],
+                    );
+                    cursor = p;
+                }
+            }
+        }
+    }
+
     fn child_count(&self, i: u16) -> usize {
         self.parent.iter().filter(|p| **p == Some(i)).count()
     }
@@ -273,9 +302,20 @@ fn is_six_neighbor(a: CellCoord, b: CellCoord) -> bool {
     matches!((dl, dx, dy), (0, 1, 0) | (0, 0, 1) | (1, 0, 0))
 }
 
+/// 6-邻居 cell 对之间的物理距离。同层步 = CELL_PITCH_UM、跨层步 = LAYER_HEIGHT_UM。
+fn segment_length_um(a: CellCoord, b: CellCoord) -> f32 {
+    use crate::constants::biology::{CELL_PITCH_UM, LAYER_HEIGHT_UM};
+    if a.layer != b.layer {
+        LAYER_HEIGHT_UM
+    } else {
+        CELL_PITCH_UM
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::biology::{CELL_PITCH_UM, LAYER_HEIGHT_UM};
     use crate::core::coord::CellCoord;
 
     fn c(layer: i32, x: i32, y: i32) -> CellCoord {
@@ -398,5 +438,44 @@ mod tests {
         let all: std::collections::HashSet<_> = t.cells().iter().copied().collect();
         let union: std::collections::HashSet<_> = endpoints.union(&wires).copied().collect();
         assert_eq!(union, all);
+    }
+
+    #[test]
+    fn pathlen_total_two_same_layer_steps() {
+        let t = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let expected = 2.0 * CELL_PITCH_UM;
+        assert!((t.pathlen_total_um() - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pathlen_total_mixed_layer_and_same_layer_steps() {
+        let t = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(1, 1, 0), c(1, 2, 0)]).unwrap();
+        let expected = 2.0 * CELL_PITCH_UM + 1.0 * LAYER_HEIGHT_UM;
+        assert!((t.pathlen_total_um() - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pathlen_to_leaf_traces_parent_chain() {
+        let t = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let expected = 2.0 * CELL_PITCH_UM;
+        assert!((t.pathlen_to_leaf_um(2) - expected).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pathlen_to_leaf_with_fork() {
+        let mut t = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        t.graft_branch(1, vec![c(0, 1, 1), c(0, 1, 2)]).unwrap();
+        let len_to_2 = t.pathlen_to_leaf_um(2);
+        let len_to_4 = t.pathlen_to_leaf_um(4);
+        assert!((len_to_2 - 2.0 * CELL_PITCH_UM).abs() < 1e-4);
+        assert!((len_to_4 - 3.0 * CELL_PITCH_UM).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pathlen_total_includes_all_segments_including_branches() {
+        let mut t = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        t.graft_branch(1, vec![c(0, 1, 1), c(0, 1, 2)]).unwrap();
+        let expected = 4.0 * CELL_PITCH_UM;
+        assert!((t.pathlen_total_um() - expected).abs() < 1e-4);
     }
 }
