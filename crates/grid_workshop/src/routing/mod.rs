@@ -11,4 +11,8 @@ pub mod ops;
 pub mod plugin;
 pub mod render;
 
-// pub-use 待后续 task 逐步加回 — 见每 task 的 Step "更新 mod.rs"。
+pub use ids::{EdgeId, PathEndpoint};
+pub use path_tree::PathTree;
+pub use edge::{
+    Edge, PlaceEdgeError, NeuronRemovalImpact, PrunedBranch, DemoteRecord, KindReplaceImpact,
+};
