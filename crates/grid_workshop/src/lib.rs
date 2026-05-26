@@ -11,6 +11,6 @@ pub use core::kind::{CellContents, NeuronKind};
 pub use plugin::{GridPlugin, GridRes};
 pub use routing::{
     DemoteRecord, Edge, EdgeId, EdgeOps, KindReplaceError, KindReplaceImpact,
-    NeuronPlaceError, NeuronRemovalImpact, NeuronRemoveError, PathEndpoint, PathTree, PathTreeError,
-    PlaceEdgeError, PrunedBranch, Routes, RoutesPlugin, RoutesRenderPlugin, RoutesRes,
+    NeuronPlaceError, NeuronRemovalImpact, NeuronRemoveError, OrganStatic, PathEndpoint, PathTree,
+    PathTreeError, PlaceEdgeError, PrunedBranch, Routes, RoutesPlugin, RoutesRenderPlugin, RoutesRes,
 };
