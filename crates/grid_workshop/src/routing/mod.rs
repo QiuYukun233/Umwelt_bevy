@@ -16,3 +16,4 @@ pub use path_tree::PathTree;
 pub use edge::{
     Edge, PlaceEdgeError, NeuronRemovalImpact, PrunedBranch, DemoteRecord, KindReplaceImpact,
 };
+pub use routes::Routes;
