@@ -19,3 +19,4 @@ pub use edge::{
 pub use routes::Routes;
 pub use ops::{EdgeOps, KindReplaceError, NeuronPlaceError, NeuronRemoveError};
 pub use plugin::{RoutesPlugin, RoutesRes};
+pub use render::RoutesRenderPlugin;
