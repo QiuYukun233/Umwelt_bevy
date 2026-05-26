@@ -26,6 +26,8 @@ pub enum PlaceEdgeError {
     ModSourceNotModulator(CellCoord),
     /// tree 拓扑非法
     InvalidTreeTopology,
+    /// `plastic` 与 `mod_source` 必须配对:plastic=true ⟺ mod_source.is_some() (spec §2.1 / 宪法 §4)
+    PlasticModSourceMismatch { plastic: bool, has_mod_source: bool },
     /// 厚度非正
     InvalidThickness(f32),
 }

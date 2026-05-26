@@ -83,6 +83,13 @@ impl Routes {
                 return Err(PlaceEdgeError::ModSourceNotModulator(ms.coord()));
             }
         }
+        // plastic ↔ mod_source 配对不变量(spec §2.1 / 宪法 §4)
+        if plastic != mod_source.is_some() {
+            return Err(PlaceEdgeError::PlasticModSourceMismatch {
+                plastic,
+                has_mod_source: mod_source.is_some(),
+            });
+        }
         // 分配 id 并落地
         let eid = EdgeId(self.next_id);
         self.next_id += 1;
@@ -270,6 +277,12 @@ impl Routes {
             }
             if !(e.thickness_d > 0.0) {
                 return Err(format!("invalid thickness on edge {:?}", eid));
+            }
+            if e.plastic != e.mod_source.is_some() {
+                return Err(format!(
+                    "plastic/mod_source mismatch on edge {:?}: plastic={}, mod_source={:?}",
+                    eid, e.plastic, e.mod_source
+                ));
             }
         }
         for (c, eid) in &self.cell_to_edge {
@@ -648,5 +661,32 @@ mod tests {
         assert!(removed_ids.contains(&e1));
         assert!(r.get(e1).is_none());
         assert!(r.get(e2).is_none());
+    }
+
+    #[test]
+    fn place_edge_plastic_without_mod_source_rejected() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::Motor),
+        ]);
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let mut r = Routes::new();
+        let err = r.place_edge(&grid, tree, 1.0, true, None).unwrap_err();
+        assert!(matches!(err, PlaceEdgeError::PlasticModSourceMismatch { plastic: true, has_mod_source: false }));
+    }
+
+    #[test]
+    fn place_edge_mod_source_without_plastic_rejected() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::Motor),
+            (c(0, 5, 0), NeuronKind::Modulator),
+        ]);
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let mut r = Routes::new();
+        let err = r
+            .place_edge(&grid, tree, 1.0, false, Some(PathEndpoint(c(0, 5, 0))))
+            .unwrap_err();
+        assert!(matches!(err, PlaceEdgeError::PlasticModSourceMismatch { plastic: false, has_mod_source: true }));
     }
 }
