@@ -11,5 +11,5 @@ pub use plugin::{GridPlugin, GridRes};
 pub use routing::{
     DemoteRecord, Edge, EdgeId, EdgeOps, KindReplaceError, KindReplaceImpact,
     NeuronPlaceError, NeuronRemovalImpact, NeuronRemoveError, PathEndpoint, PathTree,
-    PlaceEdgeError, PrunedBranch, Routes,
+    PlaceEdgeError, PrunedBranch, Routes, RoutesPlugin, RoutesRes,
 };
