@@ -10,3 +10,5 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 bevy = { version = "0.15", default-features = false, features = ["bevy_render", "bevy_pbr", "bevy_gizmos", "bevy_winit", "tonemapping_luts", "ktx2", "zstd"] }
 glam = "0.29"
+smallvec = "1.13"
+proptest = "1.5"

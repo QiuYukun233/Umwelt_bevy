@@ -7,6 +7,8 @@ license.workspace = true
 [dependencies]
 bevy = { workspace = true }
 glam = { workspace = true }
+smallvec = { workspace = true }
 
 [dev-dependencies]
 approx = "0.5"
+proptest = { workspace = true }
