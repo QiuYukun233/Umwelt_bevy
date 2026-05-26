@@ -23,7 +23,6 @@ impl Plugin for GridRenderPlugin {
 fn color_for(contents: CellContents) -> Color {
     match contents {
         CellContents::Empty => Color::NONE,
-        CellContents::Via => Color::srgb(0.85, 0.85, 0.85),
         CellContents::Neuron(NeuronKind::SensorOn) => Color::srgb(0.55, 0.85, 0.45),
         CellContents::Neuron(NeuronKind::InterExc) => Color::srgb(0.95, 0.65, 0.25),
         CellContents::Neuron(NeuronKind::InterInh) => Color::srgb(0.30, 0.55, 0.90),

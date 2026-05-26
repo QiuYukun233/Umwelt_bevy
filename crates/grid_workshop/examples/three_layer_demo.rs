@@ -18,8 +18,7 @@ fn populate_grid(mut grid: ResMut<GridRes>) {
     grid.0.place(CellCoord::new(0,  2, 0), CellContents::Neuron(NeuronKind::SensorOn)).unwrap();
     grid.0.place(CellCoord::new(0,  0, 1), CellContents::Neuron(NeuronKind::InterExc)).unwrap();
 
-    // Layer 1: inhibitory + modulator, with via from below
-    grid.0.place(CellCoord::new(1,  0, 1), CellContents::Via).unwrap();
+    // Layer 1: inhibitory + modulator
     grid.0.place(CellCoord::new(1, -1, 2), CellContents::Neuron(NeuronKind::InterInh)).unwrap();
     grid.0.place(CellCoord::new(1,  1, 2), CellContents::Neuron(NeuronKind::Modulator)).unwrap();
 

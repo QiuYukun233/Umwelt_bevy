@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn place_on_occupied_cell_returns_error() {
         let mut g = Grid::new();
-        g.place(c(0, 0, 0), CellContents::Via).unwrap();
+        g.place(c(0, 0, 0), CellContents::Neuron(NeuronKind::SensorOn)).unwrap();
         let err = g.place(c(0, 0, 0), CellContents::Neuron(NeuronKind::Modulator));
         assert!(matches!(err, Err(PlaceError::Occupied)));
     }
@@ -89,9 +89,9 @@ mod tests {
     #[test]
     fn remove_existing_returns_old_contents() {
         let mut g = Grid::new();
-        g.place(c(0, 0, 0), CellContents::Via).unwrap();
+        g.place(c(0, 0, 0), CellContents::Neuron(NeuronKind::SensorOn)).unwrap();
         let removed = g.remove(c(0, 0, 0));
-        assert_eq!(removed, Some(CellContents::Via));
+        assert_eq!(removed, Some(CellContents::Neuron(NeuronKind::SensorOn)));
         assert_eq!(g.get(c(0, 0, 0)), CellContents::Empty);
     }
 
@@ -104,13 +104,13 @@ mod tests {
     #[test]
     fn occupied_cells_iter_lists_all_placed() {
         let mut g = Grid::new();
-        g.place(c(0, 0, 0), CellContents::Via).unwrap();
+        g.place(c(0, 0, 0), CellContents::Neuron(NeuronKind::SensorOn)).unwrap();
         g.place(c(1, 2, 3), CellContents::Neuron(NeuronKind::Motor)).unwrap();
         let mut got: Vec<_> = g.occupied_cells().collect();
         got.sort_by_key(|(coord, _)| (coord.layer, coord.x, coord.y));
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, c(0, 0, 0));
-        assert_eq!(got[0].1, CellContents::Via);
+        assert_eq!(got[0].1, CellContents::Neuron(NeuronKind::SensorOn));
         assert_eq!(got[1].0, c(1, 2, 3));
         assert_eq!(got[1].1, CellContents::Neuron(NeuronKind::Motor));
     }
@@ -119,7 +119,7 @@ mod tests {
     fn len_counts_only_occupied() {
         let mut g = Grid::new();
         assert_eq!(g.len(), 0);
-        g.place(c(0, 0, 0), CellContents::Via).unwrap();
+        g.place(c(0, 0, 0), CellContents::Neuron(NeuronKind::SensorOn)).unwrap();
         assert_eq!(g.len(), 1);
         g.remove(c(0, 0, 0));
         assert_eq!(g.len(), 0);

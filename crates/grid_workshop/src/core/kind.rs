@@ -12,12 +12,18 @@ pub enum CellContents {
     #[default]
     Empty,
     Neuron(NeuronKind),
-    Via,
 }
 
 impl CellContents {
     pub fn is_occupied(self) -> bool {
         !matches!(self, CellContents::Empty)
+    }
+
+    pub fn as_neuron(self) -> Option<NeuronKind> {
+        match self {
+            CellContents::Neuron(k) => Some(k),
+            CellContents::Empty => None,
+        }
     }
 }
 
@@ -53,15 +59,17 @@ mod tests {
     }
 
     #[test]
-    fn cell_contents_via_distinguishable() {
-        assert_ne!(CellContents::Via, CellContents::Empty);
-        assert_ne!(CellContents::Via, CellContents::Neuron(NeuronKind::Motor));
+    fn is_occupied_distinguishes_empty_from_neuron() {
+        assert!(!CellContents::Empty.is_occupied());
+        assert!(CellContents::Neuron(NeuronKind::SensorOn).is_occupied());
     }
 
     #[test]
-    fn is_occupied_distinguishes_empty_from_filled() {
-        assert!(!CellContents::Empty.is_occupied());
-        assert!(CellContents::Via.is_occupied());
-        assert!(CellContents::Neuron(NeuronKind::SensorOn).is_occupied());
+    fn as_neuron_extracts_kind() {
+        assert_eq!(CellContents::Empty.as_neuron(), None);
+        assert_eq!(
+            CellContents::Neuron(NeuronKind::Modulator).as_neuron(),
+            Some(NeuronKind::Modulator)
+        );
     }
 }
