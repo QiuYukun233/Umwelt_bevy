@@ -1,5 +1,5 @@
 use bevy::prelude::*;
-use grid_workshop::{CellCoord, EdgeOps, GridPlugin, GridRes, NeuronKind};
+use grid_workshop::{CellCoord, EdgeOps, GridPlugin, GridRes, NeuronKind, Routes};
 use grid_workshop::render::GridRenderPlugin;
 
 fn main() {
