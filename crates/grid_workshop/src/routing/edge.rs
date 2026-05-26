@@ -14,6 +14,11 @@ pub struct Edge {
 }
 
 /// Spec §3.1。
+///
+/// Note: spec §3.1 also lists `Discontinuous { from, to }`. That case is caught earlier
+/// at `PathTree::from_path` time (returns `PathTreeError::Discontinuous`), so by the
+/// time `place_edge` runs, continuity is already an invariant. No corresponding variant
+/// is needed on `PlaceEdgeError`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlaceEdgeError {
     /// root 或某 leaf cell 在 Grid 上不是 Neuron (I-1)

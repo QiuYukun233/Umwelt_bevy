@@ -45,7 +45,7 @@ impl Routes {
     }
 
     /// Spec §3.1。grid 仅读不写;Routes 与 Grid 共享 cell 命名空间但持久化分离。
-    pub fn place_edge(
+    pub(crate) fn place_edge(
         &mut self,
         grid: &Grid,
         tree: PathTree,
@@ -108,7 +108,7 @@ impl Routes {
     }
 
     /// Spec §3.2.1。
-    pub fn remove_edge(&mut self, eid: EdgeId) -> Option<Edge> {
+    pub(crate) fn remove_edge(&mut self, eid: EdgeId) -> Option<Edge> {
         let edge = self.edges.remove(&eid)?;
         for wc in edge.tree.wire_cells() {
             self.cell_to_edge.remove(&wc);
@@ -125,7 +125,7 @@ impl Routes {
     }
 
     /// Spec §3.2.2。**在 Grid 实际清除 `coord` 前调用**。返回受影响 edge 全集,供 undo / UI。
-    pub fn on_neuron_removed(&mut self, coord: CellCoord) -> NeuronRemovalImpact {
+    pub(crate) fn on_neuron_removed(&mut self, coord: CellCoord) -> NeuronRemovalImpact {
         let mut impact = NeuronRemovalImpact {
             removed_edges: Vec::new(),
             pruned_branches: Vec::new(),
@@ -224,7 +224,7 @@ impl Routes {
     }
 
     /// Spec §3.3。**在 Grid 实际改 kind 后调用**(因为只关心 new_kind 的类型)。
-    pub fn on_neuron_kind_replaced(
+    pub(crate) fn on_neuron_kind_replaced(
         &mut self,
         coord: CellCoord,
         old_kind: NeuronKind,

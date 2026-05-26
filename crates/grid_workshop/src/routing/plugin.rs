@@ -1,6 +1,8 @@
-use crate::plugin::GridRes;
 use crate::routing::routes::Routes;
 use bevy::prelude::*;
+
+#[cfg(debug_assertions)]
+use crate::plugin::GridRes;
 
 #[derive(Resource, Default, Deref, DerefMut)]
 pub struct RoutesRes(pub Routes);

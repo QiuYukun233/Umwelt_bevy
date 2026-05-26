@@ -12,7 +12,7 @@ pub mod plugin;
 pub mod render;
 
 pub use ids::{EdgeId, PathEndpoint};
-pub use path_tree::PathTree;
+pub use path_tree::{PathTree, PathTreeError};
 pub use edge::{
     Edge, PlaceEdgeError, NeuronRemovalImpact, PrunedBranch, DemoteRecord, KindReplaceImpact,
 };
