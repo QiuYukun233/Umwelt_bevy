@@ -1,7 +1,5 @@
 use bevy::prelude::*;
-use grid_workshop::{
-    CellContents, CellCoord, GridPlugin, GridRes, NeuronKind,
-};
+use grid_workshop::{CellCoord, EdgeOps, GridPlugin, GridRes, NeuronKind, Routes};
 use grid_workshop::render::GridRenderPlugin;
 
 fn main() {
@@ -13,17 +11,15 @@ fn main() {
 }
 
 fn populate_grid(mut grid: ResMut<GridRes>) {
-    // Layer 0: a few sensors and inter-excitatory
-    grid.0.place(CellCoord::new(0, -2, 0), CellContents::Neuron(NeuronKind::SensorOn)).unwrap();
-    grid.0.place(CellCoord::new(0,  2, 0), CellContents::Neuron(NeuronKind::SensorOn)).unwrap();
-    grid.0.place(CellCoord::new(0,  0, 1), CellContents::Neuron(NeuronKind::InterExc)).unwrap();
-
-    // Layer 1: inhibitory + modulator
-    grid.0.place(CellCoord::new(1, -1, 2), CellContents::Neuron(NeuronKind::InterInh)).unwrap();
-    grid.0.place(CellCoord::new(1,  1, 2), CellContents::Neuron(NeuronKind::Modulator)).unwrap();
-
-    // Layer 2: motor output
-    grid.0.place(CellCoord::new(2,  0, 2), CellContents::Neuron(NeuronKind::Motor)).unwrap();
+    let mut routes = Routes::new();
+    let mut ops = EdgeOps::new(&mut grid.0, &mut routes);
+    ops.place_neuron(CellCoord::new(0, -2, 0), NeuronKind::SensorOn).unwrap();
+    ops.place_neuron(CellCoord::new(0,  2, 0), NeuronKind::SensorOn).unwrap();
+    ops.place_neuron(CellCoord::new(0,  0, 1), NeuronKind::InterExc).unwrap();
+    ops.place_neuron(CellCoord::new(1, -1, 2), NeuronKind::InterInh).unwrap();
+    ops.place_neuron(CellCoord::new(1,  1, 2), NeuronKind::Modulator).unwrap();
+    ops.place_neuron(CellCoord::new(2,  0, 2), NeuronKind::Motor).unwrap();
+    let _ = routes; // demo doesn't display edges — that's routing_demo's job (Task 10)
 }
 
 fn spawn_camera_and_light(mut commands: Commands) {

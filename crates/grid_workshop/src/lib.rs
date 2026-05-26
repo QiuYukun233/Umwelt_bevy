@@ -8,3 +8,8 @@ pub use core::coord::{CellCoord, CELL_PITCH, LAYER_PITCH};
 pub use core::grid::{Grid, PlaceError};
 pub use core::kind::{CellContents, NeuronKind};
 pub use plugin::{GridPlugin, GridRes};
+pub use routing::{
+    DemoteRecord, Edge, EdgeId, EdgeOps, KindReplaceError, KindReplaceImpact,
+    NeuronPlaceError, NeuronRemovalImpact, NeuronRemoveError, PathEndpoint, PathTree,
+    PlaceEdgeError, PrunedBranch, Routes,
+};

@@ -17,3 +17,4 @@ pub use edge::{
     Edge, PlaceEdgeError, NeuronRemovalImpact, PrunedBranch, DemoteRecord, KindReplaceImpact,
 };
 pub use routes::Routes;
+pub use ops::{EdgeOps, KindReplaceError, NeuronPlaceError, NeuronRemoveError};

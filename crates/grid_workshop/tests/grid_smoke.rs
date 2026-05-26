@@ -1,5 +1,7 @@
 use bevy::prelude::*;
-use grid_workshop::{CellContents, CellCoord, GridPlugin, GridRes, NeuronKind};
+use grid_workshop::{
+    CellContents, CellCoord, EdgeOps, GridPlugin, GridRes, NeuronKind, Routes,
+};
 
 #[test]
 fn plugin_initializes_empty_grid_resource() {
@@ -11,14 +13,14 @@ fn plugin_initializes_empty_grid_resource() {
 }
 
 #[test]
-fn plugin_lets_callers_place_via_resource_mut() {
+fn plugin_lets_callers_place_via_ops() {
     let mut app = App::new();
     app.add_plugins(GridPlugin);
     {
         let mut grid = app.world_mut().resource_mut::<GridRes>();
-        grid.0
-            .place(CellCoord::new(0, 0, 0), CellContents::Neuron(NeuronKind::Motor))
-            .unwrap();
+        let mut routes = Routes::new();
+        let mut ops = EdgeOps::new(&mut grid.0, &mut routes);
+        ops.place_neuron(CellCoord::new(0, 0, 0), NeuronKind::Motor).unwrap();
     }
     app.update();
     let grid = &app.world().resource::<GridRes>().0;

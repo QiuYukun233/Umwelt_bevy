@@ -22,7 +22,7 @@ impl Grid {
         self.cells.get(&coord).copied().unwrap_or(CellContents::Empty)
     }
 
-    pub fn place(&mut self, coord: CellCoord, contents: CellContents) -> Result<(), PlaceError> {
+    pub(crate) fn place(&mut self, coord: CellCoord, contents: CellContents) -> Result<(), PlaceError> {
         if contents == CellContents::Empty {
             return Err(PlaceError::EmptyContents);
         }
@@ -33,7 +33,7 @@ impl Grid {
         Ok(())
     }
 
-    pub fn remove(&mut self, coord: CellCoord) -> Option<CellContents> {
+    pub(crate) fn remove(&mut self, coord: CellCoord) -> Option<CellContents> {
         self.cells.remove(&coord)
     }
 
