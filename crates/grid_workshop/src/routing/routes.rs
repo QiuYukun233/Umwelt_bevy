@@ -117,6 +117,140 @@ impl Routes {
         Some(edge)
     }
 
+    /// Spec §3.2.2。**在 Grid 实际清除 `coord` 前调用**。返回受影响 edge 全集,供 undo / UI。
+    pub fn on_neuron_removed(&mut self, coord: CellCoord) -> NeuronRemovalImpact {
+        let mut impact = NeuronRemovalImpact {
+            removed_edges: Vec::new(),
+            pruned_branches: Vec::new(),
+            demoted_plastic: Vec::new(),
+        };
+
+        // 端点身份:source(被删 = 整删)、leaf(被删 = 剪叶)。
+        // 一个神经元可同时是 e1 的 source + e2 的 leaf —— 各自处理。
+        let bucket_owned: Vec<EdgeId> = self
+            .endpoint_to_edges
+            .get(&coord)
+            .map(|v| v.iter().copied().collect())
+            .unwrap_or_default();
+
+        for eid in bucket_owned {
+            let role_is_source = self
+                .edges
+                .get(&eid)
+                .map(|e| e.tree.root() == coord)
+                .unwrap_or(false);
+            if role_is_source {
+                if let Some(edge) = self.remove_edge(eid) {
+                    impact.removed_edges.push((eid, edge));
+                }
+            } else {
+                // 是叶 — 剪到最近 fork
+                let leaf_idx = self
+                    .edges
+                    .get(&eid)
+                    .and_then(|e| {
+                        e.tree
+                            .leaves()
+                            .find(|(_, c)| *c == coord)
+                            .map(|(i, _)| i)
+                    });
+                let Some(leaf_idx) = leaf_idx else {
+                    continue;
+                };
+                let outcome = self
+                    .edges
+                    .get_mut(&eid)
+                    .unwrap()
+                    .tree
+                    .prune_to_node(leaf_idx);
+                match outcome {
+                    PruneOutcome::WholeTreeCollapsed => {
+                        if let Some(edge) = self.remove_edge(eid) {
+                            impact.removed_edges.push((eid, edge));
+                        }
+                    }
+                    PruneOutcome::Pruned {
+                        fork_attach_cell,
+                        branch_cells,
+                        branch_parent,
+                    } => {
+                        // 同步两索引:被剪段的 wire/leaf 都要从 cell_to_edge / endpoint_to_edges 拿掉。
+                        // 简化做法:删边对应的所有 cell 反查项,然后再按当前 tree 重建。
+                        self.reindex_edge(eid);
+                        impact.pruned_branches.push((
+                            eid,
+                            PrunedBranch {
+                                fork_attach_cell,
+                                branch_cells,
+                                branch_parent,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        // mod_source 失效降级(coord 是某 plastic edge 的 mod_source,不是其端点)
+        let demote_targets: Vec<EdgeId> = self
+            .edges
+            .iter()
+            .filter_map(|(eid, e)| {
+                if e.mod_source.map(|m| m.coord()) == Some(coord) {
+                    Some(*eid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for eid in demote_targets {
+            let edge = self.edges.get_mut(&eid).unwrap();
+            impact.demoted_plastic.push(DemoteRecord {
+                edge: eid,
+                was_plastic: edge.plastic,
+                was_mod_source: edge.mod_source,
+            });
+            edge.plastic = false;
+            edge.mod_source = None;
+        }
+
+        impact
+    }
+
+    /// 内部:某条边 tree 改变后,清掉它在两索引里的旧记录并按当前 tree 重建。
+    fn reindex_edge(&mut self, eid: EdgeId) {
+        // 先按 cell_to_edge 反查:把所有指向 eid 的 entry 删掉
+        let stale_wires: Vec<CellCoord> = self
+            .cell_to_edge
+            .iter()
+            .filter_map(|(c, e)| if *e == eid { Some(*c) } else { None })
+            .collect();
+        for c in stale_wires {
+            self.cell_to_edge.remove(&c);
+        }
+        // endpoint_to_edges 反查:把含 eid 的桶里 eid 去掉
+        let stale_eps: Vec<CellCoord> = self
+            .endpoint_to_edges
+            .iter()
+            .filter_map(|(c, v)| if v.contains(&eid) { Some(*c) } else { None })
+            .collect();
+        for c in stale_eps {
+            if let Some(v) = self.endpoint_to_edges.get_mut(&c) {
+                v.retain(|x| *x != eid);
+                if v.is_empty() {
+                    self.endpoint_to_edges.remove(&c);
+                }
+            }
+        }
+        // 按当前 tree 重建
+        let edge = self.edges.get(&eid).unwrap();
+        for wc in edge.tree.wire_cells() {
+            self.cell_to_edge.insert(wc, eid);
+        }
+        for ep in edge.tree.endpoint_cells() {
+            self.endpoint_to_edges.entry(ep).or_default().push(eid);
+        }
+    }
+
     /// Debug-only: check every invariant I-1..I-7 from spec §2.3.
     /// Returns Err with a description on first failure.
     pub fn validate_invariants(&self, grid: &Grid) -> Result<(), String> {
@@ -422,5 +556,97 @@ mod tests {
         r.remove_edge(e1).unwrap();
         let e2 = r.place_edge(&grid, t2, 1.0, false, None).unwrap();
         assert_ne!(e1, e2);
+    }
+
+    #[test]
+    fn remove_source_neuron_cascades_whole_edge() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::Motor),
+        ]);
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let mut r = Routes::new();
+        let eid = r.place_edge(&grid, tree, 1.0, false, None).unwrap();
+
+        let impact = r.on_neuron_removed(c(0, 0, 0));
+        assert_eq!(impact.removed_edges.len(), 1);
+        assert_eq!(impact.removed_edges[0].0, eid);
+        assert!(impact.pruned_branches.is_empty());
+        assert!(r.get(eid).is_none());
+        assert!(r.edges_at_endpoint(c(0, 0, 0)).is_empty());
+    }
+
+    #[test]
+    fn remove_target_leaf_prunes_branch_keeps_siblings() {
+        let mut g = Grid::new();
+        g.place(c(0, 0, 0), CellContents::Neuron(NeuronKind::SensorOn)).unwrap();
+        g.place(c(0, 2, 0), CellContents::Neuron(NeuronKind::Motor)).unwrap();
+        g.place(c(0, 1, 1), CellContents::Neuron(NeuronKind::Motor)).unwrap();
+        let mut tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        tree.graft_branch(1, vec![c(0, 1, 1)]).unwrap();
+        let mut r = Routes::new();
+        let eid = r.place_edge(&g, tree, 1.0, false, None).unwrap();
+
+        let impact = r.on_neuron_removed(c(0, 1, 1));
+        assert!(impact.removed_edges.is_empty());
+        assert_eq!(impact.pruned_branches.len(), 1);
+        let (pruned_eid, pb) = &impact.pruned_branches[0];
+        assert_eq!(*pruned_eid, eid);
+        assert_eq!(pb.fork_attach_cell, c(0, 1, 0));
+        assert_eq!(pb.branch_cells, vec![c(0, 1, 1)]);
+        let edge = r.get(eid).unwrap();
+        assert!(edge.tree.is_path());
+        let leaves: Vec<_> = edge.tree.leaves().map(|(_, c)| c).collect();
+        assert_eq!(leaves, vec![c(0, 2, 0)]);
+        r.validate_invariants(&g).unwrap();
+    }
+
+    #[test]
+    fn remove_modulator_demotes_plastic_edge() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::Motor),
+            (c(0, 5, 0), NeuronKind::Modulator),
+        ]);
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let mut r = Routes::new();
+        let eid = r
+            .place_edge(&grid, tree, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
+            .unwrap();
+        assert!(r.get(eid).unwrap().plastic);
+
+        let impact = r.on_neuron_removed(c(0, 5, 0));
+        assert!(impact.removed_edges.is_empty());
+        assert_eq!(impact.demoted_plastic.len(), 1);
+        let d = &impact.demoted_plastic[0];
+        assert_eq!(d.edge, eid);
+        assert!(d.was_plastic);
+        assert_eq!(d.was_mod_source, Some(PathEndpoint(c(0, 5, 0))));
+        let edge = r.get(eid).unwrap();
+        assert!(!edge.plastic);
+        assert!(edge.mod_source.is_none());
+        assert_eq!(edge.tree.root(), c(0, 0, 0));
+    }
+
+    #[test]
+    fn remove_neuron_that_is_both_source_and_leaf() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::InterExc),
+            (c(0, 4, 0), NeuronKind::Motor),
+        ]);
+        let t1 = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let t2 = PathTree::from_path(vec![c(0, 2, 0), c(0, 3, 0), c(0, 4, 0)]).unwrap();
+        let mut r = Routes::new();
+        let e1 = r.place_edge(&grid, t1, 1.0, false, None).unwrap();
+        let e2 = r.place_edge(&grid, t2, 1.0, false, None).unwrap();
+
+        let impact = r.on_neuron_removed(c(0, 2, 0));
+        let removed_ids: Vec<_> = impact.removed_edges.iter().map(|(i, _)| *i).collect();
+        assert!(removed_ids.contains(&e2));
+        // e1 是 leaf 被剪 — 单端 path 全删
+        assert!(removed_ids.contains(&e1));
+        assert!(r.get(e1).is_none());
+        assert!(r.get(e2).is_none());
     }
 }
