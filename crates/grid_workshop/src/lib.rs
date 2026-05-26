@@ -3,6 +3,7 @@ pub mod plugin;
 pub mod render;
 pub mod debug;
 pub mod routing;
+pub mod constants;
 
 pub use core::coord::{CellCoord, CELL_PITCH, LAYER_PITCH};
 pub use core::grid::{Grid, PlaceError};
