@@ -56,7 +56,7 @@ impl Routes {
         if !tree.validate_topology() {
             return Err(PlaceEdgeError::InvalidTreeTopology);
         }
-        if !(thickness_d > 0.0) {
+        if !thickness_d.is_finite() || thickness_d <= 0.0 {
             return Err(PlaceEdgeError::InvalidThickness(thickness_d));
         }
         // I-1: 端点必须是神经元
@@ -78,10 +78,10 @@ impl Routes {
             }
         }
         // I-5: mod_source 必须是 Modulator
-        if let Some(ms) = mod_source {
-            if !matches!(grid.get(ms.coord()), CellContents::Neuron(NeuronKind::Modulator)) {
-                return Err(PlaceEdgeError::ModSourceNotModulator(ms.coord()));
-            }
+        if let Some(ms) = mod_source
+            && !matches!(grid.get(ms.coord()), CellContents::Neuron(NeuronKind::Modulator))
+        {
+            return Err(PlaceEdgeError::ModSourceNotModulator(ms.coord()));
         }
         // plastic ↔ mod_source 配对不变量(spec §2.1 / 宪法 §4)
         if plastic != mod_source.is_some() {
@@ -304,12 +304,12 @@ impl Routes {
                     return Err(format!("I-1 violated: edge {:?} endpoint {:?} not neuron", eid, ep));
                 }
             }
-            if let Some(ms) = e.mod_source {
-                if !matches!(grid.get(ms.coord()), CellContents::Neuron(NeuronKind::Modulator)) {
-                    return Err(format!("I-5 violated: edge {:?} mod_source not Modulator", eid));
-                }
+            if let Some(ms) = e.mod_source
+                && !matches!(grid.get(ms.coord()), CellContents::Neuron(NeuronKind::Modulator))
+            {
+                return Err(format!("I-5 violated: edge {:?} mod_source not Modulator", eid));
             }
-            if !(e.thickness_d > 0.0) {
+            if !e.thickness_d.is_finite() || e.thickness_d <= 0.0 {
                 return Err(format!("invalid thickness on edge {:?}", eid));
             }
             if e.plastic != e.mod_source.is_some() {

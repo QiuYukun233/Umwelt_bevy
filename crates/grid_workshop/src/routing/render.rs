@@ -20,8 +20,8 @@ fn draw_edges_gizmos(routes: Res<RoutesRes>, mut gizmos: Gizmos) {
         let parent = edge.tree.parent();
         for i in 1..cells.len() {
             if let Some(p) = parent[i] {
-                let a = Vec3::from(cells[p as usize].to_world());
-                let b = Vec3::from(cells[i].to_world());
+                let a = cells[p as usize].to_world();
+                let b = cells[i].to_world();
                 gizmos.line(a, b, color);
             }
         }

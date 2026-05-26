@@ -61,7 +61,7 @@ mod tests {
         let c = CellCoord { layer: -1, x: -2, y: -3 };
         let w = c.to_world();
         assert_relative_eq!(w.x, -2.0 * CELL_PITCH);
-        assert_relative_eq!(w.y, -1.0 * LAYER_PITCH);
+        assert_relative_eq!(w.y, -LAYER_PITCH);
         assert_relative_eq!(w.z, -3.0 * CELL_PITCH);
     }
 

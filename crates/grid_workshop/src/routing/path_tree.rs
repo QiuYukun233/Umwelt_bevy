@@ -81,8 +81,8 @@ impl PathTree {
         let first_new = self.cells.len() as u16;
         self.cells.push(branch_cells[0]);
         self.parent.push(Some(attach_at));
-        for i in 1..branch_cells.len() {
-            self.cells.push(branch_cells[i]);
+        for (i, cell) in branch_cells.iter().enumerate().skip(1) {
+            self.cells.push(*cell);
             self.parent.push(Some(first_new + (i - 1) as u16));
         }
         Ok(())
@@ -195,7 +195,7 @@ impl PathTree {
     }
 
     pub fn is_leaf(&self, i: u16) -> bool {
-        !self.parent.iter().any(|p| *p == Some(i))
+        !self.parent.contains(&Some(i))
     }
 
     fn child_count(&self, i: u16) -> usize {

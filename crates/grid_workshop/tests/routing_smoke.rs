@@ -23,13 +23,15 @@ fn edge_ops_round_trip_through_app() {
         // then put them back. This bypasses Bevy's mutual-borrow restriction
         // for two ResMut at once. In a real system, callers would build a
         // single system that takes both ResMut params.
-        let mut grid_res = world.resource_mut::<GridRes>();
-        let mut grid_inner: Grid = std::mem::take(&mut grid_res.0);
-        drop(grid_res);
+        let mut grid_inner: Grid = {
+            let mut grid_res = world.resource_mut::<GridRes>();
+            std::mem::take(&mut grid_res.0)
+        };
 
-        let mut routes_res = world.resource_mut::<RoutesRes>();
-        let mut routes_inner: Routes = std::mem::take(&mut routes_res.0);
-        drop(routes_res);
+        let mut routes_inner: Routes = {
+            let mut routes_res = world.resource_mut::<RoutesRes>();
+            std::mem::take(&mut routes_res.0)
+        };
 
         {
             let mut ops = EdgeOps::new(&mut grid_inner, &mut routes_inner);
