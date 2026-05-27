@@ -53,6 +53,14 @@ impl EdgeKindCode {
             _ => EdgeKindCode::Exc,
         }
     }
+
+    pub fn from_node_type(t: NodeTypeCode) -> Self {
+        match t {
+            NodeTypeCode::InterInh => EdgeKindCode::Inh,
+            NodeTypeCode::Modulator => EdgeKindCode::Mod,
+            _ => EdgeKindCode::Exc,
+        }
+    }
 }
 
 /// Flat compiled topology. Indices stable for one `EvalTopology`;
@@ -141,11 +149,7 @@ impl EvalTopology {
             let from_idx = *coord_to_idx
                 .get(&root)
                 .expect("edge root must be a known neuron (I-1)");
-            let source_kind = match grid.get(root) {
-                CellContents::Neuron(k) => k,
-                _ => panic!("edge root must be a neuron cell"),
-            };
-            let kind_code = EdgeKindCode::from_source_kind(source_kind);
+            let kind_code = EdgeKindCode::from_node_type(node_kind[from_idx]);
 
             let mod_src_idx = if edge.plastic {
                 let m = edge
@@ -168,6 +172,9 @@ impl EvalTopology {
                 edge_from.push(from_idx);
                 edge_to.push(to_idx);
                 edge_kind.push(kind_code);
+                // edge.weight / edge.init_w: C-2 Edge has no scalar synaptic weight yet
+                // (Edge.thickness_d is a physical diameter, not a synaptic weight). When
+                // the workshop UI grows a weight control, wire it here. For now, 1.0.
                 edge_weight.push(1.0);
                 edge_attenuation.push(atten);
                 edge_delay_ticks.push(dticks);
@@ -269,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn ijk_lex_order_within_partition() {
+    fn layer_xy_lex_order_within_partition() {
         let mut grid = Grid::default();
         let mut routes = Routes::new();
         let mut ops = EdgeOps::new(&mut grid, &mut routes);
