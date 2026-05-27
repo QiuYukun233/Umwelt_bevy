@@ -242,6 +242,14 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
     // Step 4: plastic update (batch.js:522-542). Uses THIS tick's outputs.
     // We're still pre-swap: `output_next` holds this-tick non-sensor outputs;
     // `output` holds this-tick sensor outputs (latched in Step 2).
+    // Helper: this-tick output for any node, sensor or not.
+    let this_tick_output = |i: usize| -> f32 {
+        if i < topo.sensor_count {
+            state.output[i]
+        } else {
+            state.output_next[i]
+        }
+    };
     for e in 0..topo.edge_count {
         if !topo.edge_plastic[e] {
             continue;
@@ -253,14 +261,6 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
         let from_idx = topo.edge_from[e];
         let to_idx = topo.edge_to[e];
 
-        // Helper: this-tick output for any node, sensor or not.
-        let this_tick_output = |i: usize| -> f32 {
-            if i < topo.sensor_count {
-                state.output[i]
-            } else {
-                state.output_next[i]
-            }
-        };
         let pre = clamp01(this_tick_output(from_idx));
         let post = clamp01(this_tick_output(to_idx));
         let m = clamp01(this_tick_output(mod_idx));
@@ -481,7 +481,9 @@ mod tests {
         let plastic_edge = (0..topo.edge_count)
             .find(|&e| topo.edge_plastic[e])
             .expect("at least one plastic edge");
-        // Topology currently hardcodes edge_init_w=1.0 (no UI yet, topology.rs:183).
+        // Override authored init weight to 0.1 so Hebbian growth is visible.
+        // (topology.rs currently hardcodes edge_init_w = 1.0 = Dale ceiling;
+        // once C-2 Edge gains an authored init_w field, this override goes away.)
         // Hand-override the baseline below the Dale ceiling so Hebbian growth has
         // headroom — otherwise w starts saturated and the η drive is canceled by
         // the clamp. Same pattern as `manual_delay_shifts_signal_by_delay_ticks`,
@@ -495,7 +497,6 @@ mod tests {
         }
         let w_final = s.plastic_w[plastic_edge];
 
-        println!("w_initial={} w_final={}", w_initial, w_final);
         assert!(
             w_final > w_initial,
             "plastic weight should grow under saturated Hebbian drive (was {}, now {})",
