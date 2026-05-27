@@ -6,6 +6,8 @@
 
 pub mod topology;
 pub mod step;
+pub mod puzzle;
 
 pub use topology::EvalTopology;
 pub use step::{EvalState, step_eval};
+pub use puzzle::{Cmp, Expected, ParStatus, ParTarget, Puzzle, PuzzleResult, run_puzzle};
