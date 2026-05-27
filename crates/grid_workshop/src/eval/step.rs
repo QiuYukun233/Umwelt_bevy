@@ -121,7 +121,9 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
             let from_idx = topo.edge_from[e];
             let dticks = topo.edge_delay_ticks[e];
 
-            // Task 3 — delay not yet implemented. Just read prev/output.
+            // Delay-aware source read (batch.js:425-434).
+            //   dticks <= 0 : sensor → freshly-latched; non-sensor → prev tick
+            //   dticks > 0  : read history[from_idx, tick - dticks]
             let src = if dticks <= 0 {
                 if from_idx < topo.sensor_count {
                     state.output[from_idx]
@@ -129,8 +131,13 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
                     state.output_prev[from_idx]
                 }
             } else {
-                // Task 4 will replace this. For now, fall back to prev.
-                state.output_prev[from_idx]
+                let t = state.tick as i64;
+                let d = dticks as i64;
+                let r = ring as i64;
+                // Same modular slot formula as batch.js:432:
+                //   ((tick - delay) % ring + ring) % ring
+                let slot = (((t - d) % r) + r) % r;
+                state.output_history[from_idx * ring + (slot as usize)]
             };
 
             let eff_w = if topo.edge_plastic[e] {
@@ -306,5 +313,78 @@ mod tests {
         }
         let motor_idx = topo.eval_order[0];
         assert!(s.output[motor_idx].abs() < 1e-6);
+    }
+
+    #[test]
+    fn delay_zero_ticks_behaves_as_instant() {
+        // sensor → inter_exc with default zero delay; with constant
+        // sensor input 1.0, after enough ticks output is positive.
+        let mut grid = Grid::default();
+        let mut routes = Routes::new();
+        let mut ops = EdgeOps::new(&mut grid, &mut routes);
+        ops.place_neuron(CellCoord::new(0, 0, 0), NeuronKind::SensorOn)
+            .unwrap();
+        ops.place_neuron(CellCoord::new(0, 2, 0), NeuronKind::InterExc)
+            .unwrap();
+        let tree = PathTree::from_path(vec![
+            CellCoord::new(0, 0, 0),
+            CellCoord::new(0, 1, 0),
+            CellCoord::new(0, 2, 0),
+        ])
+        .unwrap();
+        ops.place_edge(tree, 1.0, false, None).unwrap();
+
+        let topo = EvalTopology::compile(&grid, &routes);
+        assert_eq!(topo.edge_delay_ticks[0], 0, "default edge has 0 ms delay");
+        let mut s = EvalState::new(&topo);
+        for _ in 0..10 {
+            step_eval(&topo, &mut s, &[1.0]);
+        }
+        let inter_idx = topo.eval_order[0];
+        assert!(s.output[inter_idx] > 0.0);
+    }
+
+    #[test]
+    fn manual_delay_shifts_signal_by_delay_ticks() {
+        // Build sensor → inter_exc, then HAND-OVERRIDE edge_delay_ticks=6
+        // and ring_size=7 on the topology after compile. This isolates the
+        // ring-buffer logic from C-2's path-length-derived delay.
+        let mut grid = Grid::default();
+        let mut routes = Routes::new();
+        let mut ops = EdgeOps::new(&mut grid, &mut routes);
+        ops.place_neuron(CellCoord::new(0, 0, 0), NeuronKind::SensorOn)
+            .unwrap();
+        ops.place_neuron(CellCoord::new(0, 2, 0), NeuronKind::InterExc)
+            .unwrap();
+        let tree = PathTree::from_path(vec![
+            CellCoord::new(0, 0, 0),
+            CellCoord::new(0, 1, 0),
+            CellCoord::new(0, 2, 0),
+        ])
+        .unwrap();
+        ops.place_edge(tree, 1.0, false, None).unwrap();
+
+        let mut topo = EvalTopology::compile(&grid, &routes);
+        topo.edge_delay_ticks[0] = 6;
+        topo.ring_size = 7; // max_delay + 1
+
+        let mut s = EvalState::new(&topo);
+        // First 6 ticks: history is zero-filled → inter reads 0 → output ~0.
+        for _ in 0..6 {
+            step_eval(&topo, &mut s, &[1.0]);
+        }
+        let inter_idx = topo.eval_order[0];
+        assert!(
+            s.output[inter_idx].abs() < 1e-9,
+            "ticks < delay_ticks: inter should still be at rest"
+        );
+        // After enough ticks past the delay, inter responds.
+        for _ in 0..20 {
+            step_eval(&topo, &mut s, &[1.0]);
+        }
+        assert!(
+            s.output[inter_idx] > 0.0,
+            "after enough ticks past delay, inter should respond"
+        );
     }
 }
