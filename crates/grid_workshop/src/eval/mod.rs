@@ -5,5 +5,7 @@
 //! Ports `src/neural/batch.js:stepBatch` to Bevy. Single ant only (A = 1 hard-coded).
 
 pub mod topology;
+pub mod step;
 
 pub use topology::EvalTopology;
+pub use step::{EvalState, step_eval};
