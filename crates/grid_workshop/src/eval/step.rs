@@ -239,7 +239,38 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
     }
     state.tick += 1;
 
-    // (Step 4: plastic update lives in Task 5; not implemented here.)
+    // Step 4: plastic update (batch.js:522-542). Uses THIS tick's outputs.
+    // We're still pre-swap: `output_next` holds this-tick non-sensor outputs;
+    // `output` holds this-tick sensor outputs (latched in Step 2).
+    for e in 0..topo.edge_count {
+        if !topo.edge_plastic[e] {
+            continue;
+        }
+        let mod_idx = topo.edge_mod_src[e];
+        if mod_idx == usize::MAX {
+            continue;
+        }
+        let from_idx = topo.edge_from[e];
+        let to_idx = topo.edge_to[e];
+
+        // Helper: this-tick output for any node, sensor or not.
+        let this_tick_output = |i: usize| -> f32 {
+            if i < topo.sensor_count {
+                state.output[i]
+            } else {
+                state.output_next[i]
+            }
+        };
+        let pre = clamp01(this_tick_output(from_idx));
+        let post = clamp01(this_tick_output(to_idx));
+        let m = clamp01(this_tick_output(mod_idx));
+
+        let cur = state.plastic_w[e];
+        let baseline = topo.edge_init_w[e];
+        let dw = econst::LEARNING_RATE * pre * post * m;
+        let decay = econst::WEIGHT_DECAY_RATE * (baseline - cur);
+        state.plastic_w[e] = clamp_dale(cur + dw + decay);
+    }
 
     // Tick end: swap output_prev ↔ output_next
     std::mem::swap(&mut state.output_prev, &mut state.output_next);
@@ -386,6 +417,95 @@ mod tests {
         assert!(
             s.output[inter_idx] > 0.0,
             "after enough ticks past delay, inter should respond"
+        );
+    }
+
+    #[test]
+    fn hebbian_growth_with_saturated_drive() {
+        // Build: sensor → modulator (drives mod to ~1 over time),
+        //        sensor → inter_exc plastic-bound-to-modulator,
+        //        inter_exc → motor (not strictly needed but exercise full path).
+        // With pre=post=mod=1, Hebbian Δw = η pushes plastic weight up;
+        // decay pulls toward baseline; net: weight grows and saturates ≤ Dale ceiling 1.0.
+        use crate::routing::ids::PathEndpoint;
+
+        let mut grid = Grid::default();
+        let mut routes = Routes::new();
+        let mut ops = EdgeOps::new(&mut grid, &mut routes);
+        ops.place_neuron(CellCoord::new(0, 0, 0), NeuronKind::SensorOn)
+            .unwrap();
+        ops.place_neuron(CellCoord::new(0, 2, 0), NeuronKind::InterExc)
+            .unwrap();
+        ops.place_neuron(CellCoord::new(0, 4, 0), NeuronKind::Modulator)
+            .unwrap();
+        ops.place_neuron(CellCoord::new(0, 2, 2), NeuronKind::Motor)
+            .unwrap();
+        // Path A: sensor → modulator. Route around the inter_exc cell (0,2,0).
+        let path_to_mod = PathTree::from_path(vec![
+            CellCoord::new(0, 0, 0),
+            CellCoord::new(0, 1, 0),
+            CellCoord::new(1, 1, 0),
+            CellCoord::new(1, 2, 0),
+            CellCoord::new(1, 3, 0),
+            CellCoord::new(1, 4, 0),
+            CellCoord::new(0, 4, 0),
+        ])
+        .unwrap();
+        ops.place_edge(path_to_mod, 1.0, false, None).unwrap();
+        // Path B: sensor → inter_exc, plastic, bound to modulator at (0,4,0).
+        let path_to_inter = PathTree::from_path(vec![
+            CellCoord::new(0, 0, 0),
+            CellCoord::new(-1, 0, 0),
+            CellCoord::new(-1, 1, 0),
+            CellCoord::new(-1, 2, 0),
+            CellCoord::new(0, 2, 0),
+        ])
+        .unwrap();
+        ops.place_edge(
+            path_to_inter,
+            1.0,
+            true,
+            Some(PathEndpoint(CellCoord::new(0, 4, 0))),
+        )
+        .unwrap();
+        // (Optional) Path C: inter_exc → motor, exercises downstream path.
+        let path_to_motor = PathTree::from_path(vec![
+            CellCoord::new(0, 2, 0),
+            CellCoord::new(0, 2, 1),
+            CellCoord::new(0, 2, 2),
+        ])
+        .unwrap();
+        ops.place_edge(path_to_motor, 1.0, false, None).unwrap();
+
+        let mut topo = EvalTopology::compile(&grid, &routes);
+        let plastic_edge = (0..topo.edge_count)
+            .find(|&e| topo.edge_plastic[e])
+            .expect("at least one plastic edge");
+        // Topology currently hardcodes edge_init_w=1.0 (no UI yet, topology.rs:183).
+        // Hand-override the baseline below the Dale ceiling so Hebbian growth has
+        // headroom — otherwise w starts saturated and the η drive is canceled by
+        // the clamp. Same pattern as `manual_delay_shifts_signal_by_delay_ticks`,
+        // which hand-overrides edge_delay_ticks.
+        topo.edge_init_w[plastic_edge] = 0.1;
+        let mut s = EvalState::new(&topo);
+
+        let w_initial = s.plastic_w[plastic_edge];
+        for _ in 0..200 {
+            step_eval(&topo, &mut s, &[1.0]);
+        }
+        let w_final = s.plastic_w[plastic_edge];
+
+        println!("w_initial={} w_final={}", w_initial, w_final);
+        assert!(
+            w_final > w_initial,
+            "plastic weight should grow under saturated Hebbian drive (was {}, now {})",
+            w_initial,
+            w_final
+        );
+        assert!(
+            w_final <= 1.0_f32 + 1e-6,
+            "plastic weight must stay clamped to Dale ceiling (got {})",
+            w_final
         );
     }
 }
