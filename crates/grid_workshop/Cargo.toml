@@ -8,6 +8,8 @@ license.workspace = true
 bevy = { workspace = true }
 glam = { workspace = true }
 smallvec = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 approx = "0.5"

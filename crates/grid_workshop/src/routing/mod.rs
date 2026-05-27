@@ -11,6 +11,7 @@ pub mod ops;
 pub mod plugin;
 pub mod render;
 pub mod cost;
+pub mod export;
 
 pub use ids::{EdgeId, PathEndpoint};
 pub use path_tree::{PathTree, PathTreeError};
@@ -22,3 +23,4 @@ pub use ops::{EdgeOps, KindReplaceError, NeuronPlaceError, NeuronRemoveError};
 pub use plugin::{RoutesPlugin, RoutesRes};
 pub use render::RoutesRenderPlugin;
 pub use cost::OrganStatic;
+pub use export::{to_module_json, SCHEMA_VERSION};

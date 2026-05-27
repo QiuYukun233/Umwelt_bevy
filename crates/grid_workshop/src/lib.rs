@@ -13,4 +13,5 @@ pub use routing::{
     DemoteRecord, Edge, EdgeId, EdgeOps, KindReplaceError, KindReplaceImpact,
     NeuronPlaceError, NeuronRemovalImpact, NeuronRemoveError, OrganStatic, PathEndpoint, PathTree,
     PathTreeError, PlaceEdgeError, PrunedBranch, Routes, RoutesPlugin, RoutesRenderPlugin, RoutesRes,
+    to_module_json, SCHEMA_VERSION,
 };
