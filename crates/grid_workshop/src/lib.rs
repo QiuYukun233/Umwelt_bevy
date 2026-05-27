@@ -4,6 +4,7 @@ pub mod render;
 pub mod debug;
 pub mod routing;
 pub mod constants;
+pub mod eval;
 
 pub use core::coord::{CellCoord, CELL_PITCH, LAYER_PITCH};
 pub use core::grid::{Grid, PlaceError};
@@ -15,3 +16,4 @@ pub use routing::{
     PathTreeError, PlaceEdgeError, PrunedBranch, Routes, RoutesPlugin, RoutesRenderPlugin, RoutesRes,
     to_module_json, SCHEMA_VERSION,
 };
+pub use eval::EvalTopology;
