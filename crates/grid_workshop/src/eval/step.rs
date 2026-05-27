@@ -190,7 +190,7 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
                 next_h = h.clamp(0.0, econst::MAX_H_REBOUND);
                 let drive = exc_sum * gain
                     - econst::W_INH * inh_sum * gain
-                    - 2.0 * prev_adapt
+                    - 2.0 * prev_adapt    // JS batch.js:490 literal — not ADAPT_SUBTRACT_SCALE
                     + econst::DEFAULT_G_REBOUND * next_h;
                 let ns = (prev_state + (-prev_state + drive) * (dt / tau)).clamp(-1.0, 1.0);
                 next_state = ns;
@@ -235,7 +235,10 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
 
     // Tick end: swap output_prev ↔ output_next
     std::mem::swap(&mut state.output_prev, &mut state.output_next);
-    // For convenience, reflect this tick's outputs in state.output (non-sensor slots).
+    // Maintain invariant: after step_eval returns, state.output[i] holds
+    // THIS tick's output for ALL nodes. Sensors were mirrored in Step 2;
+    // non-sensors are mirrored here from output_prev (which holds this
+    // tick's results post-swap).
     for &i in &topo.eval_order {
         state.output[i] = state.output_prev[i];
     }
