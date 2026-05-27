@@ -15,6 +15,7 @@ use crate::core::grid::Grid;
 use crate::eval::{step::EvalState, step_eval, EvalTopology};
 use crate::routing::cost::OrganStatic;
 use crate::routing::Routes;
+use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
 pub struct Puzzle {
@@ -26,6 +27,14 @@ pub struct Puzzle {
     pub par: ParTarget,
 }
 
+/// Comparison operator for `Expected::ThresholdByTick`. `Ge` and `Le`
+/// share the same EXISTS-satisfied semantics: result is `passed` iff
+/// `motor[t] op value` holds at any t ∈ [0, by_tick].
+///
+/// **TODO**: for inhibition / "stays-below" puzzles, this needs a separate
+/// `StaysBelowThrough` variant with universal quantification, since `Le`
+/// currently trivially passes at t=0 (motor starts at rest). Defer until
+/// such a puzzle is actually authored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cmp {
     Ge,
@@ -64,6 +73,10 @@ pub struct ParStatus {
 
 #[derive(Debug, Clone)]
 pub struct PuzzleResult {
+    /// Correctness pass/fail per `puzzle.expected`. **Independent of par**:
+    /// par status is reported separately via `par_pass`. A puzzle can be
+    /// `passed: true` while exceeding par on any/all three cost axes —
+    /// that's still a "you solved it but used too much" outcome.
     pub passed: bool,
     pub fail_reason: Option<String>,
     pub static_cost: OrganStatic,
@@ -77,7 +90,6 @@ pub struct PuzzleResult {
 pub fn run_puzzle(puzzle: &Puzzle, grid: &Grid, routes: &Routes) -> PuzzleResult {
     let topo = EvalTopology::compile(grid, routes);
 
-    use std::collections::HashMap;
     let coord_to_idx: HashMap<CellCoord, usize> = topo
         .node_coord
         .iter()
@@ -131,9 +143,12 @@ pub fn run_puzzle(puzzle: &Puzzle, grid: &Grid, routes: &Routes) -> PuzzleResult
         let row: Vec<f32> = motor_topo_indices.iter().map(|&i| s.output[i]).collect();
         motor_trace.push(row);
 
-        // Activity power: sum_over_neurons(output * coef * dt).
+        // Activity power: sum over NON-SENSOR neurons only. Sensors are
+        // exogenously clamped to input values, not driven by circuit firing —
+        // counting them would inflate activity_pj by the integrated input
+        // timeline regardless of circuit design.
         let mut tick_sum = 0.0_f32;
-        for &out in s.output.iter() {
+        for &out in s.output.iter().skip(topo.sensor_count) {
             tick_sum += out;
         }
         activity_pj += tick_sum * activity_coef * econst::EVAL_DT_SECONDS;
