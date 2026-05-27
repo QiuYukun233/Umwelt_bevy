@@ -26,8 +26,22 @@ impl EvalState {
     pub fn new(topo: &EvalTopology) -> Self {
         let n = topo.node_count;
         let e = topo.edge_count;
+        // Modulators boot at the gain-baseline state (batch.js:134-140), NOT
+        // at zero. The init value maps to MOD_GAIN_BASELINE=1.0 through
+        // gain_from_mod's normalization: (1 - 0.1)/(3 - 0.1) = 9/29 ≈ 0.3103.
+        // Initializing to 0 silently drifts plastic learning at sub-1e-5
+        // (caught by the hebbian oracle).
+        let mod_init =
+            (econst::MOD_GAIN_BASELINE - econst::MOD_GAIN_MIN)
+                / (econst::MOD_GAIN_MAX - econst::MOD_GAIN_MIN);
+        let mut state = vec![0.0_f32; n];
+        for (i, s) in state.iter_mut().enumerate() {
+            if matches!(topo.node_kind[i], NodeTypeCode::Modulator) {
+                *s = mod_init;
+            }
+        }
         EvalState {
-            state: vec![0.0; n],
+            state,
             adapt: vec![0.0; n],
             h_rebound: vec![0.0; n],
             output: vec![0.0; n],
@@ -190,16 +204,18 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
             }
             NodeTypeCode::InterInh => {
                 let mut h = prev_h;
+                let tau_discharge_i = topo.tau_discharge[i].max(0.05);
+                let g_rebound_i = topo.g_rebound[i];
                 if prev_state < econst::DEFAULT_REBOUND_THRESHOLD && inh_sum > 0.0 {
                     h += inh_sum * econst::PIR_ACCUM_SCALE * dt;
                 } else {
-                    h *= (-dt / econst::DEFAULT_TAU_DISCHARGE).exp();
+                    h *= (-dt / tau_discharge_i).exp();
                 }
                 next_h = h.clamp(0.0, econst::MAX_H_REBOUND);
                 let drive = exc_sum * gain
                     - econst::W_INH * inh_sum * gain
                     - 2.0 * prev_adapt    // JS batch.js:490 literal — not ADAPT_SUBTRACT_SCALE
-                    + econst::DEFAULT_G_REBOUND * next_h;
+                    + g_rebound_i * next_h;
                 let ns = (prev_state + (-prev_state + drive) * (dt / tau)).clamp(-1.0, 1.0);
                 next_state = ns;
                 let eff = clamp01(ns);
@@ -266,7 +282,12 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
         let m = clamp01(this_tick_output(mod_idx));
 
         let cur = state.plastic_w[e];
-        let baseline = topo.edge_init_w[e];
+        // Spec §6 / batch.js:529,539: decay pulls toward `edge.weight`
+        // (the authored synaptic baseline), NOT `edge.init_w` (the runtime
+        // starting weight). For Bevy these are tracked as separate fields;
+        // confusing them silently drifts plastic_w by O(WEIGHT_DECAY_RATE)
+        // per tick (caught by the hebbian oracle at 1e-5).
+        let baseline = topo.edge_weight[e];
         let dw = econst::LEARNING_RATE * pre * post * m;
         let decay = econst::WEIGHT_DECAY_RATE * (baseline - cur);
         state.plastic_w[e] = clamp_dale(cur + dw + decay);

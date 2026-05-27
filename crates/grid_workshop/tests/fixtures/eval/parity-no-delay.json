@@ -29,7 +29,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -38,7 +40,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -47,7 +51,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -56,7 +62,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -65,7 +73,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -74,7 +84,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -83,7 +95,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -92,7 +106,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -101,7 +117,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -110,7 +128,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -119,7 +139,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -128,7 +150,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -137,7 +161,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -146,7 +172,9 @@
         0
       ],
       "kind": "SensorOn",
-      "tau": 0.5
+      "tau": 0.5,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -155,7 +183,9 @@
         0
       ],
       "kind": "Motor",
-      "tau": 0
+      "tau": 0,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -164,7 +194,9 @@
         0
       ],
       "kind": "Motor",
-      "tau": 0
+      "tau": 0,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -173,7 +205,9 @@
         0
       ],
       "kind": "Motor",
-      "tau": 0
+      "tau": 0,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -182,7 +216,9 @@
         0
       ],
       "kind": "Motor",
-      "tau": 0
+      "tau": 0,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -191,7 +227,9 @@
         0
       ],
       "kind": "Motor",
-      "tau": 0
+      "tau": 0,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -200,7 +238,9 @@
         0
       ],
       "kind": "Motor",
-      "tau": 0
+      "tau": 0,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -209,7 +249,9 @@
         0
       ],
       "kind": "InterExc",
-      "tau": 3
+      "tau": 3,
+      "tau_discharge": 10,
+      "g_rebound": 7
     },
     {
       "coord": [
@@ -218,7 +260,9 @@
         0
       ],
       "kind": "InterExc",
-      "tau": 3
+      "tau": 3,
+      "tau_discharge": 10,
+      "g_rebound": 7
     }
   ],
   "edges": [

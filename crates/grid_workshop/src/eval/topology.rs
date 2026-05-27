@@ -73,6 +73,14 @@ pub struct EvalTopology {
     pub node_kind: Vec<NodeTypeCode>,
     pub tau: Vec<f32>,
     pub tau_adapt: Vec<f32>,
+    /// PIR discharge time-constant per node (JS `tauDischarge[i]`,
+    /// batch.js:128,487). Inter-inh nodes can override this from the JS side
+    /// (`addNeuronNode(..., { tau_discharge })`); used in step.rs PIR path.
+    pub tau_discharge: Vec<f32>,
+    /// Per-node g_rebound multiplier (JS `gRebound[i]`, batch.js:130,490).
+    /// Inter-inh nodes can override this too; used as the coefficient on
+    /// `next_h` in the inter-inh drive term.
+    pub g_rebound: Vec<f32>,
 
     pub eval_order: Vec<usize>,
 
@@ -118,6 +126,8 @@ impl EvalTopology {
         let mut node_kind: Vec<NodeTypeCode> = Vec::with_capacity(total);
         let mut tau: Vec<f32> = Vec::with_capacity(total);
         let mut tau_adapt: Vec<f32> = Vec::with_capacity(total);
+        let mut tau_discharge: Vec<f32> = Vec::with_capacity(total);
+        let mut g_rebound: Vec<f32> = Vec::with_capacity(total);
 
         for (c, k) in sensors.iter().chain(others.iter()) {
             let kc = NodeTypeCode::from_neuron_kind(*k);
@@ -126,6 +136,11 @@ impl EvalTopology {
             node_kind.push(kc);
             tau.push(t);
             tau_adapt.push(crate::constants::eval::tau_adapt_for(t));
+            // C-2 NeuronKind doesn't carry per-node PIR overrides yet; use
+            // global defaults. JS dumper exposes per-node tau_discharge /
+            // g_rebound; oracle tests fill these slots directly.
+            tau_discharge.push(crate::constants::eval::DEFAULT_TAU_DISCHARGE);
+            g_rebound.push(crate::constants::eval::DEFAULT_G_REBOUND);
         }
 
         let node_count = node_coord.len();
@@ -211,6 +226,8 @@ impl EvalTopology {
             node_kind,
             tau,
             tau_adapt,
+            tau_discharge,
+            g_rebound,
             eval_order,
             edge_count,
             edge_from,
