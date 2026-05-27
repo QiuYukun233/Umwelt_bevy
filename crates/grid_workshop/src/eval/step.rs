@@ -134,9 +134,10 @@ pub fn step_eval(topo: &EvalTopology, state: &mut EvalState, sensor_inputs: &[f3
                 let t = state.tick as i64;
                 let d = dticks as i64;
                 let r = ring as i64;
-                // Same modular slot formula as batch.js:432:
-                //   ((tick - delay) % ring + ring) % ring
-                let slot = (((t - d) % r) + r) % r;
+                // JS batch.js:432 uses the (((x % r) + r) % r) idiom because JS lacks
+                // a Euclidean modulo; in Rust, `rem_euclid` does the same thing in one
+                // op and self-documents the "non-negative remainder" intent.
+                let slot = (t - d).rem_euclid(r);
                 state.output_history[from_idx * ring + (slot as usize)]
             };
 
@@ -367,7 +368,7 @@ mod tests {
         let mut topo = EvalTopology::compile(&grid, &routes);
         topo.edge_delay_ticks[0] = 6;
         topo.ring_size = 7; // max_delay + 1
-
+        // NOTE: EvalState must be built AFTER this — output_history is sized from ring_size.
         let mut s = EvalState::new(&topo);
         // First 6 ticks: history is zero-filled → inter reads 0 → output ~0.
         for _ in 0..6 {
