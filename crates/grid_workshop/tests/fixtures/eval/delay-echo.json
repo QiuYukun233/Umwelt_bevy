@@ -270,7 +270,8 @@
       "plastic": false,
       "mod_source": null,
       "delay_ticks_override": 6,
-      "attenuation_override": null
+      "attenuation_override": null,
+      "init_w_override": null
     },
     {
       "from": [
@@ -324,7 +325,8 @@
       "plastic": false,
       "mod_source": null,
       "delay_ticks_override": null,
-      "attenuation_override": null
+      "attenuation_override": null,
+      "init_w_override": null
     }
   ],
   "input_timeline": [

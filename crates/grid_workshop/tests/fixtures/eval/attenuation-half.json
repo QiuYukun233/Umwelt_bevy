@@ -231,7 +231,8 @@
       "plastic": false,
       "mod_source": null,
       "delay_ticks_override": null,
-      "attenuation_override": 0.5
+      "attenuation_override": 0.5,
+      "init_w_override": null
     }
   ],
   "input_timeline": [
