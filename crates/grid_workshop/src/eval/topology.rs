@@ -139,6 +139,10 @@ impl EvalTopology {
             // C-2 NeuronKind doesn't carry per-node PIR overrides yet; use
             // global defaults. JS dumper exposes per-node tau_discharge /
             // g_rebound; oracle tests fill these slots directly.
+            // TODO(future Bevy UI / C-4-extension): wire per-neuron tau_discharge /
+            // g_rebound from Grid metadata once authored neuron overrides exist.
+            // Currently only the oracle test loader fills non-default values
+            // (tests/eval_oracle.rs::build_topo).
             tau_discharge.push(crate::constants::eval::DEFAULT_TAU_DISCHARGE);
             g_rebound.push(crate::constants::eval::DEFAULT_G_REBOUND);
         }

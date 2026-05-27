@@ -134,6 +134,12 @@ fn load_fixture(name: &str) -> Fixture {
 ///
 /// Per-edge `delay_ticks_override` / `attenuation_override` / `init_w_override`
 /// are applied here as the canonical values for the synthesized topology.
+///
+/// **Mirrors `EvalTopology::compile`'s invariants** — sensors first in node
+/// layout, both partitions lex-sorted by `(layer, x, y)`, CSR-style
+/// `incoming_start`/`incoming_list`, `eval_order = sensor_count..node_count`.
+/// Keep in sync with `eval::topology::EvalTopology::compile` if either side
+/// changes — a silent divergence here would mask port bugs at the oracle.
 fn build_topo(fx: &Fixture) -> (EvalTopology, Vec<usize>, Vec<usize>) {
     // The fixture's `neurons` list often labels intermediate path cells as
     // "neurons" too (a JS dumper quirk). The real eval-graph nodes are the
