@@ -1,3 +1,4 @@
+use crate::constants::eval::{EDGE_WEIGHT_MAX, EDGE_WEIGHT_MIN};
 use crate::core::coord::CellCoord;
 use crate::core::grid::Grid;
 use crate::core::kind::{CellContents, NeuronKind};
@@ -93,7 +94,11 @@ impl Routes {
         }
         // weight 范围:plastic-aware。accept-if-in-range 形式 → NaN 自动落入拒绝分支
         // (NaN 的所有比较为 false)。固定 [0.1,1.0] / 可塑 [0,1](宪法:可塑允许从 0 学起)。
-        let (w_lo, w_hi) = if plastic { (0.0, 1.0) } else { (0.1, 1.0) };
+        let (w_lo, w_hi) = if plastic {
+            (0.0, EDGE_WEIGHT_MAX)
+        } else {
+            (EDGE_WEIGHT_MIN, EDGE_WEIGHT_MAX)
+        };
         if !(weight >= w_lo && weight <= w_hi) {
             return Err(PlaceEdgeError::WeightOutOfRange { weight, plastic });
         }
@@ -829,6 +834,22 @@ mod tests {
             let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
             let err = r.place_edge(&grid, tree, 1.0, w, false, None).unwrap_err();
             assert!(matches!(err, PlaceEdgeError::WeightOutOfRange { .. }), "w={w}");
+        }
+        // plastic=true out-of-range also rejected (pins the plastic upper bound)
+        {
+            let grid = neuron_grid_with(&[
+                (c(0, 0, 0), NeuronKind::SensorOn),
+                (c(0, 2, 0), NeuronKind::InterExc),
+                (c(0, 5, 0), NeuronKind::Modulator),
+            ]);
+            for w in [1.5_f32, -0.1] {
+                let mut r = Routes::new();
+                let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+                let err = r
+                    .place_edge(&grid, tree, 1.0, w, true, Some(PathEndpoint(c(0, 5, 0))))
+                    .unwrap_err();
+                assert!(matches!(err, PlaceEdgeError::WeightOutOfRange { plastic: true, .. }), "plastic w={w}");
+            }
         }
     }
 
