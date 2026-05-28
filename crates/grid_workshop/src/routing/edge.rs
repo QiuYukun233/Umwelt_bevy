@@ -38,6 +38,8 @@ pub enum PlaceEdgeError {
     PlasticModSourceMismatch { plastic: bool, has_mod_source: bool },
     /// 厚度非正
     InvalidThickness(f32),
+    /// weight 超出 plastic-aware 合法区间(固定 [0.1,1.0] / 可塑 [0,1]);NaN/inf 也走这里
+    WeightOutOfRange { weight: f32, plastic: bool },
 }
 
 /// Spec §3.2.2 — 给 undo / UI 报告用。

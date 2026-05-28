@@ -91,6 +91,12 @@ impl Routes {
                 has_mod_source: mod_source.is_some(),
             });
         }
+        // weight 范围:plastic-aware。accept-if-in-range 形式 → NaN 自动落入拒绝分支
+        // (NaN 的所有比较为 false)。固定 [0.1,1.0] / 可塑 [0,1](宪法:可塑允许从 0 学起)。
+        let (w_lo, w_hi) = if plastic { (0.0, 1.0) } else { (0.1, 1.0) };
+        if !(weight >= w_lo && weight <= w_hi) {
+            return Err(PlaceEdgeError::WeightOutOfRange { weight, plastic });
+        }
         // 分配 id 并落地
         let eid = EdgeId(self.next_id);
         self.next_id += 1;
@@ -764,5 +770,78 @@ mod tests {
         r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap();
         let impact = r.on_neuron_kind_replaced(c(0, 0, 0), NeuronKind::SensorOn, NeuronKind::InterExc);
         assert!(impact.demoted_plastic.is_empty());
+    }
+
+    #[test]
+    fn weight_cross_range_005_plastic_accepts_fixed_rejects() {
+        // 0.05: accepted as plastic, rejected as fixed — proves range branches on `plastic`.
+        {
+            let grid = neuron_grid_with(&[
+                (c(0, 0, 0), NeuronKind::SensorOn),
+                (c(0, 2, 0), NeuronKind::InterExc),
+            ]);
+            let mut r = Routes::new();
+            let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+            let err = r.place_edge(&grid, tree, 1.0, 0.05, false, None).unwrap_err();
+            assert!(matches!(err, PlaceEdgeError::WeightOutOfRange { plastic: false, .. }));
+        }
+        {
+            let grid = neuron_grid_with(&[
+                (c(0, 0, 0), NeuronKind::SensorOn),
+                (c(0, 2, 0), NeuronKind::InterExc),
+                (c(0, 5, 0), NeuronKind::Modulator),
+            ]);
+            let mut r = Routes::new();
+            let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+            r.place_edge(&grid, tree, 1.0, 0.05, true, Some(PathEndpoint(c(0, 5, 0))))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn weight_shared_boundaries_accepted() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::InterExc),
+            (c(0, 5, 0), NeuronKind::Modulator),
+        ]);
+        for w in [0.1_f32, 1.0] {
+            let mut r = Routes::new();
+            let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+            r.place_edge(&grid, tree, 1.0, w, false, None).unwrap();
+        }
+        for w in [0.0_f32, 1.0] {
+            let mut r = Routes::new();
+            let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+            r.place_edge(&grid, tree, 1.0, w, true, Some(PathEndpoint(c(0, 5, 0))))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn weight_out_of_range_rejected() {
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::InterExc),
+        ]);
+        for w in [1.5_f32, -0.1, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut r = Routes::new();
+            let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+            let err = r.place_edge(&grid, tree, 1.0, w, false, None).unwrap_err();
+            assert!(matches!(err, PlaceEdgeError::WeightOutOfRange { .. }), "w={w}");
+        }
+    }
+
+    #[test]
+    fn weight_nan_rejected() {
+        // Pins accept-if-in-range form: reject-if-out (w<lo||w>hi) would let NaN through.
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::InterExc),
+        ]);
+        let mut r = Routes::new();
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let err = r.place_edge(&grid, tree, 1.0, f32::NAN, false, None).unwrap_err();
+        assert!(matches!(err, PlaceEdgeError::WeightOutOfRange { .. }));
     }
 }
