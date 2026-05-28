@@ -8,13 +8,15 @@
 //! Keys:  Space = play/pause   S = single step   R = reset state
 //!        Tab   = toggle edit mode (top-down orthographic camera)
 //!        1-5   = place kind: 1 SensorOn  2 InterExc  3 InterInh  4 Modulator  5 Motor
-//!        P/C/X/K = tool: Place / Connect / Delete / Replace
+//!        P/C/X/K/M = tool: Place / Connect / Delete / Replace / Move
 //!
 //! Edit-mode left-click:
 //!   Place   — click empty cell → place neuron of selected kind
 //!   Connect — click neuron A, then neuron B → auto-route edge A→B
 //!   Delete  — click neuron → remove neuron (cascade)
 //!   Replace — click neuron → replace its kind with selected kind
+//!   Move    — click neuron, then click empty cell → move + re-route its edges
+//!             (limited: only neurons whose edges are all single-leaf & non-plastic)
 
 use bevy::prelude::*;
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
@@ -56,6 +58,7 @@ enum Tool {
     Connect,
     Delete,
     Replace,
+    Move,
 }
 
 #[derive(Resource)]
@@ -65,6 +68,7 @@ struct EditState {
     tool: Tool,
     place_kind: NeuronKind,
     connect_from: Option<CellCoord>,
+    move_from: Option<CellCoord>,
 }
 
 impl Default for EditState {
@@ -75,8 +79,32 @@ impl Default for EditState {
             tool: Tool::Place,
             place_kind: NeuronKind::SensorOn,
             connect_from: None,
+            move_from: None,
         }
     }
+}
+
+/// Limited-move guard: a neuron is movable only when every incident edge is a
+/// simple single-leaf, non-plastic edge, and it is not a modulator bound by any
+/// plastic edge. Returns `Some(reason)` if NOT movable. (Fan-out trees, plastic
+/// edges, and mid-tree leaves need tree/plasticity-aware re-routing the
+/// single-target auto-router doesn't do — use Delete + rebuild for those.)
+fn movability_reason(routes: &grid_workshop::Routes, src: CellCoord) -> Option<String> {
+    for (_eid, edge) in routes.edges() {
+        if edge.mod_source.map(|m| m.coord()) == Some(src) {
+            return Some("it is a modulator bound by a plastic edge".into());
+        }
+    }
+    for &eid in routes.edges_at_endpoint(src) {
+        let edge = routes.get(eid).expect("endpoint edge must exist");
+        if edge.plastic {
+            return Some("it has a plastic edge".into());
+        }
+        if edge.tree.leaves().count() != 1 {
+            return Some("it has a fan-out (multi-leaf) edge".into());
+        }
+    }
+    None
 }
 
 // ── Camera marker + saved view ────────────────────────────────────────────────
@@ -179,7 +207,7 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
     let cost = routes.0.organ_static(&grid.0);
     info!(
         "eval_viewer ready. Keys: Space play/pause | S step | R reset | Tab edit-mode.\n\
-         Edit: P place | C connect | X delete | K replace | 1-5 neuron kind.\n\
+         Edit: P place | C connect | X delete | K replace | M move | 1-5 neuron kind.\n\
          COST volume={:.0} um3  membrane={:.0} um2  static={:.0} pJ/s",
         cost.total_volume_um3, cost.total_membrane_um2, cost.total_static_pj_s
     );
@@ -266,6 +294,11 @@ fn handle_keys(
     if keys.just_pressed(KeyCode::KeyK) {
         edit.tool = Tool::Replace;
         info!("[K] tool = Replace");
+    }
+    if keys.just_pressed(KeyCode::KeyM) {
+        edit.tool = Tool::Move;
+        edit.move_from = None;
+        info!("[M] tool = Move (from cleared)");
     }
 
     // --- Kind selection ---
@@ -449,6 +482,82 @@ fn handle_edit_click(
                 }
             }
         }
+
+        Tool::Move => match edit.move_from {
+            None => {
+                if !matches!(contents, CellContents::Neuron(_)) {
+                    warn!("[Move] cell {:?} is not a neuron", cell);
+                    return;
+                }
+                if let Some(reason) = movability_reason(&routes.0, cell) {
+                    warn!("[Move] {:?} not movable: {} — use Delete + rebuild", cell, reason);
+                    return;
+                }
+                edit.move_from = Some(cell);
+                info!("[Move] from {:?} — click an empty destination cell", cell);
+            }
+            Some(src) => {
+                // Destination must be free of BOTH a neuron and a wire.
+                if contents != CellContents::Empty || routes.0.edge_at_wire_cell(cell).is_some() {
+                    warn!("[Move] destination {:?} not free (neuron or wire) — pick another", cell);
+                    return;
+                }
+                let CellContents::Neuron(kind) = grid.0.get(src) else {
+                    warn!("[Move] source {:?} is no longer a neuron", src);
+                    edit.move_from = None;
+                    return;
+                };
+                // Gather incident edges before mutating: (other endpoint, src_is_root, d, weight).
+                let mut recorded: Vec<(CellCoord, bool, f32, f32)> = Vec::new();
+                for &eid in routes.0.edges_at_endpoint(src) {
+                    let edge = routes.0.get(eid).expect("endpoint edge must exist");
+                    let root = edge.tree.root();
+                    let leaf = edge.tree.leaves().next().expect("movable => single leaf").1;
+                    let src_is_root = root == src;
+                    let other = if src_is_root { leaf } else { root };
+                    recorded.push((other, src_is_root, edge.thickness_d, edge.weight));
+                }
+                // Remove source (cascades its edges) then place it at the destination.
+                {
+                    let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                    if let Err(e) = ops.remove_neuron(src) {
+                        warn!("[Move] remove failed: {:?}", e);
+                        edit.move_from = None;
+                        return;
+                    }
+                    if let Err(e) = ops.place_neuron(cell, kind) {
+                        warn!("[Move] place at dest failed: {:?}", e);
+                        edit.move_from = None;
+                        return;
+                    }
+                }
+                // Re-route each former edge to/from the new position (direction preserved).
+                let (mut reconnected, mut dropped) = (0u32, 0u32);
+                for (other, src_is_root, th, w) in recorded {
+                    let (from, to) = if src_is_root { (cell, other) } else { (other, cell) };
+                    if let Some(path) = route_same_layer(&grid.0, &routes.0, from, to) {
+                        let tree = PathTree::from_path(path).unwrap();
+                        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                        match ops.place_edge(tree, th, w, false, None) {
+                            Ok(_) => reconnected += 1,
+                            Err(e) => {
+                                warn!("[Move] re-route {:?}->{:?} failed: {:?}", from, to, e);
+                                dropped += 1;
+                            }
+                        }
+                    } else {
+                        warn!("[Move] no route to reconnect {:?} <-> {:?} — edge dropped", cell, other);
+                        dropped += 1;
+                    }
+                }
+                info!(
+                    "[Move] {:?} -> {:?}: {} edge(s) reconnected, {} dropped",
+                    src, cell, reconnected, dropped
+                );
+                edit.move_from = None;
+                sim.recompile(&grid.0, &routes.0);
+            }
+        },
     }
 }
 
