@@ -73,6 +73,27 @@ pub fn reference_solution(grid: &mut Grid, routes: &mut Routes) -> EdgeId {
     ops.place_edge(tree, 1.0, 1.0, false, None).unwrap()
 }
 
+#[cfg(test)]
+fn too_long_path() -> Vec<CellCoord> {
+    let mut p = Vec::new();
+    for y in 0..=11 {
+        p.push(CellCoord::new(0, 10, y));
+    }
+    for x in 11..=20 {
+        p.push(CellCoord::new(0, x, 11)); // wrap far past the wall's end
+    }
+    for y in 12..=13 {
+        p.push(CellCoord::new(0, 20, y));
+    }
+    for x in (10..=19).rev() {
+        p.push(CellCoord::new(0, x, 13));
+    }
+    for y in 14..=24 {
+        p.push(CellCoord::new(0, 10, y));
+    }
+    p
+}
+
 fn reference_path() -> Vec<CellCoord> {
     let mut p = Vec::new();
     for y in 0..=11 {
@@ -127,5 +148,39 @@ mod tests {
         assert!(result.par_pass.volume_pass, "volume {} > par", result.static_cost.total_volume_um3);
         assert!(result.par_pass.membrane_pass, "membrane {} > par", result.static_cost.total_membrane_um2);
         assert!(result.par_pass.power_pass, "power over par");
+    }
+
+    #[test]
+    fn too_long_route_fails_correctness() {
+        use crate::eval::puzzle::run_puzzle;
+        let (mut grid, mut routes, puzzle) = damaged();
+        // Wrap far around (x=20) -> ~44 cells -> atten ~0.48 < 0.5.
+        let tree = PathTree::from_path(too_long_path()).unwrap();
+        {
+            let mut ops = EdgeOps::new(&mut grid, &mut routes);
+            ops.place_edge(tree, 1.0, 1.0, false, None).unwrap();
+        }
+        let result = run_puzzle(&puzzle, &grid, &routes);
+        assert!(
+            !result.passed,
+            "over-long route should fail correctness (signal too attenuated)"
+        );
+    }
+
+    #[test]
+    #[ignore = "calibration: prints reference cost to tune ParTarget"]
+    fn print_reference_cost() {
+        use crate::eval::puzzle::run_puzzle;
+        let (mut grid, mut routes, puzzle) = damaged();
+        reference_solution(&mut grid, &mut routes);
+        let r = run_puzzle(&puzzle, &grid, &routes);
+        println!(
+            "REFERENCE COST: volume_um3={} membrane_um2={} static_pj_s={} activity_pj={} total_power={}",
+            r.static_cost.total_volume_um3,
+            r.static_cost.total_membrane_um2,
+            r.static_cost.total_static_pj_s,
+            r.activity_pj,
+            r.static_cost.total_static_pj_s + r.activity_pj,
+        );
     }
 }
