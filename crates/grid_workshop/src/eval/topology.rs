@@ -191,14 +191,14 @@ impl EvalTopology {
                 edge_from.push(from_idx);
                 edge_to.push(to_idx);
                 edge_kind.push(kind_code);
-                // Task 3 wires edge.weight into edge_weight / edge_init_w here; the field
-                // now exists on Edge but compile() intentionally still pushes 1.0 until then.
-                edge_weight.push(1.0);
+                // 单一授权值同时充当固定权重 / 可塑 baseline(edge_weight)与可塑 tick-0 起点
+                // (edge_init_w)。两者发散仅是 test/save-state seam(oracle override),非授权旋钮。
+                edge_weight.push(edge.weight);
                 edge_attenuation.push(atten);
                 edge_delay_ticks.push(dticks);
                 edge_plastic.push(edge.plastic);
                 edge_mod_src.push(mod_src_idx);
-                edge_init_w.push(1.0);
+                edge_init_w.push(edge.weight);
             }
         }
 
@@ -339,5 +339,28 @@ mod tests {
         assert_eq!(topo.edge_count, 2);
         assert_eq!(topo.edge_from[0], topo.edge_from[1]);
         assert!(matches!(topo.edge_kind[0], EdgeKindCode::Exc));
+    }
+
+    #[test]
+    fn compile_propagates_authored_weight_to_both_arrays() {
+        let mut grid = Grid::default();
+        let mut routes = Routes::new();
+        let mut ops = EdgeOps::new(&mut grid, &mut routes);
+        ops.place_neuron(CellCoord::new(0, 0, 0), NeuronKind::SensorOn)
+            .unwrap();
+        ops.place_neuron(CellCoord::new(0, 2, 0), NeuronKind::InterExc)
+            .unwrap();
+        let tree = PathTree::from_path(vec![
+            CellCoord::new(0, 0, 0),
+            CellCoord::new(0, 1, 0),
+            CellCoord::new(0, 2, 0),
+        ])
+        .unwrap();
+        ops.place_edge(tree, 1.0, 0.6, false, None).unwrap();
+
+        let topo = EvalTopology::compile(&grid, &routes);
+        assert_eq!(topo.edge_count, 1);
+        assert_eq!(topo.edge_weight[0], 0.6);
+        assert_eq!(topo.edge_init_w[0], 0.6);
     }
 }
