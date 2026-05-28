@@ -12,6 +12,7 @@ pub mod plugin;
 pub mod render;
 pub mod cost;
 pub mod export;
+pub mod pathfind;
 
 pub use ids::{EdgeId, PathEndpoint};
 pub use path_tree::{PathTree, PathTreeError};
@@ -24,3 +25,4 @@ pub use plugin::{RoutesPlugin, RoutesRes};
 pub use render::RoutesRenderPlugin;
 pub use cost::OrganStatic;
 pub use export::{to_module_json, SCHEMA_VERSION};
+pub use pathfind::route_same_layer;
