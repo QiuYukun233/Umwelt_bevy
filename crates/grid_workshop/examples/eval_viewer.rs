@@ -6,17 +6,25 @@
 //! neuron cubes, playback keys, and a cost/tick text overlay.
 //!
 //! Keys:  Space = play/pause   S = single step   R = reset state
+//!        Tab   = toggle edit mode (top-down orthographic camera)
+//!        1-5   = place kind: 1 SensorOn  2 InterExc  3 InterInh  4 Modulator  5 Motor
+//!        P/C/X/K = tool: Place / Connect / Delete / Replace
 //!
-//! Eval state is read straight off public APIs (EvalTopology::compile, EvalState,
-//! step_eval, all-neuron `output`); no eval-layer change was needed for this.
+//! Edit-mode left-click:
+//!   Place   — click empty cell → place neuron of selected kind
+//!   Connect — click neuron A, then neuron B → auto-route edge A→B
+//!   Delete  — click neuron → remove neuron (cascade)
+//!   Replace — click neuron → replace its kind with selected kind
 
 use bevy::prelude::*;
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::{
-    CellCoord, EdgeOps, GridPlugin, GridRes, NeuronKind, PathTree, RoutesPlugin,
-    RoutesRenderPlugin, RoutesRes,
+    route_same_layer, CellContents, CellCoord, EdgeOps, GridPlugin, GridRes, NeuronKind, PathTree,
+    RoutesPlugin, RoutesRenderPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
 };
+
+// ── Sim resource ──────────────────────────────────────────────────────────────
 
 #[derive(Resource)]
 struct Sim {
@@ -33,21 +41,72 @@ impl Sim {
         let inputs = vec![1.0_f32; self.topo.sensor_count]; // all sensors held ON
         step_eval(&self.topo, &mut self.state, &inputs);
     }
+    fn recompile(&mut self, grid: &grid_workshop::Grid, routes: &grid_workshop::Routes) {
+        self.topo = EvalTopology::compile(grid, routes);
+        self.state = EvalState::new(&self.topo);
+        info!("[edit] sim recompiled ({} nodes)", self.topo.node_count);
+    }
 }
+
+// ── Edit state ────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Place,
+    Connect,
+    Delete,
+    Replace,
+}
+
+#[derive(Resource)]
+struct EditState {
+    edit_mode: bool,
+    layer: i32,
+    tool: Tool,
+    place_kind: NeuronKind,
+    connect_from: Option<CellCoord>,
+}
+
+impl Default for EditState {
+    fn default() -> Self {
+        Self {
+            edit_mode: false,
+            layer: 0,
+            tool: Tool::Place,
+            place_kind: NeuronKind::SensorOn,
+            connect_from: None,
+        }
+    }
+}
+
+// ── Camera marker + saved view ────────────────────────────────────────────────
+
+#[derive(Component)]
+struct MainCamera;
+
+/// Saved perspective transform so we can restore it when leaving edit mode.
+#[derive(Resource)]
+struct PerspectiveView {
+    transform: Transform,
+}
+
+// ── App ───────────────────────────────────────────────────────────────────────
 
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins((GridPlugin, GridRenderPlugin, RoutesPlugin, RoutesRenderPlugin))
+        .init_resource::<EditState>()
         .add_systems(Startup, (build_scene, spawn_camera_and_light))
-        .add_systems(Update, (handle_keys, advance_sim, color_by_activation).chain())
+        .add_systems(
+            Update,
+            (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
+        )
         .run();
 }
 
-/// Build a small demo scene with visible dynamics: a feedforward chain
-/// (S -> InterExc -> Motor, watch the leaky ramp) and a mutual-inhibition pair
-/// (two InterInh cross-inhibiting under tonic drive — watch them fight / oscillate).
-/// Then compile the eval topology once and insert the Sim resource.
+// ── Scene setup ───────────────────────────────────────────────────────────────
+
 fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: ResMut<RoutesRes>) {
     {
         let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
@@ -119,7 +178,8 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
     let state = EvalState::new(&topo);
     let cost = routes.0.organ_static(&grid.0);
     info!(
-        "eval_viewer ready. Keys: Space play/pause | S step | R reset. \
+        "eval_viewer ready. Keys: Space play/pause | S step | R reset | Tab edit-mode.\n\
+         Edit: P place | C connect | X delete | K replace | 1-5 neuron kind.\n\
          COST volume={:.0} um3  membrane={:.0} um2  static={:.0} pJ/s",
         cost.total_volume_um3, cost.total_membrane_um2, cost.total_static_pj_s
     );
@@ -130,10 +190,55 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
     });
 }
 
-fn handle_keys(keys: Res<ButtonInput<KeyCode>>, mut sim: ResMut<Sim>) {
+// ── Key handling ──────────────────────────────────────────────────────────────
+
+fn handle_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut sim: ResMut<Sim>,
+    mut edit: ResMut<EditState>,
+    mut cam_q: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
+    persp: Option<Res<PerspectiveView>>,
+    mut commands: Commands,
+) {
+    // --- Tab: toggle edit mode and swap camera ---
+    if keys.just_pressed(KeyCode::Tab) {
+        edit.edit_mode = !edit.edit_mode;
+        if let Ok((mut cam_tf, mut proj)) = cam_q.get_single_mut() {
+            if edit.edit_mode {
+                // Save perspective transform (only on first toggle in; if resource exists, skip)
+                if persp.is_none() {
+                    commands.insert_resource(PerspectiveView {
+                        transform: *cam_tf,
+                    });
+                }
+                // Top-down orthographic: position high above current layer, look straight down
+                let plane_y = edit.layer as f32 * LAYER_PITCH;
+                *cam_tf = Transform::from_xyz(0.0, plane_y + 200.0, 0.0)
+                    .looking_at(Vec3::new(0.0, plane_y, 0.0), Vec3::Z);
+                *proj = Projection::Orthographic(OrthographicProjection {
+                    scale: 15.0, // ~30 cells across at 1.0 pitch-per-cell
+                    ..OrthographicProjection::default_3d()
+                });
+                info!("[Tab] edit mode ON  layer={}", edit.layer);
+            } else {
+                // Restore perspective
+                if let Some(saved) = persp {
+                    *cam_tf = saved.transform;
+                }
+                *proj = Projection::default();
+                info!("[Tab] edit mode OFF (view)");
+            }
+        }
+    }
+
+    // --- Sim controls (work in both modes) ---
     if keys.just_pressed(KeyCode::Space) {
         sim.playing = !sim.playing;
-        info!("[Space] {} @ tick {}", if sim.playing { "play" } else { "pause" }, sim.state.tick);
+        info!(
+            "[Space] {} @ tick {}",
+            if sim.playing { "play" } else { "pause" },
+            sim.state.tick
+        );
     }
     if keys.just_pressed(KeyCode::KeyS) {
         sim.step();
@@ -143,13 +248,219 @@ fn handle_keys(keys: Res<ButtonInput<KeyCode>>, mut sim: ResMut<Sim>) {
         sim.reset();
         info!("[R] reset -> tick {}", sim.state.tick);
     }
+
+    // --- Tool selection (edit-mode convenience; active in both so you can pre-select) ---
+    if keys.just_pressed(KeyCode::KeyP) {
+        edit.tool = Tool::Place;
+        info!("[P] tool = Place");
+    }
+    if keys.just_pressed(KeyCode::KeyC) {
+        edit.tool = Tool::Connect;
+        edit.connect_from = None;
+        info!("[C] tool = Connect (from cleared)");
+    }
+    if keys.just_pressed(KeyCode::KeyX) {
+        edit.tool = Tool::Delete;
+        info!("[X] tool = Delete");
+    }
+    if keys.just_pressed(KeyCode::KeyK) {
+        edit.tool = Tool::Replace;
+        info!("[K] tool = Replace");
+    }
+
+    // --- Kind selection ---
+    if keys.just_pressed(KeyCode::Digit1) {
+        edit.place_kind = NeuronKind::SensorOn;
+        info!("[1] kind = SensorOn");
+    }
+    if keys.just_pressed(KeyCode::Digit2) {
+        edit.place_kind = NeuronKind::InterExc;
+        info!("[2] kind = InterExc");
+    }
+    if keys.just_pressed(KeyCode::Digit3) {
+        edit.place_kind = NeuronKind::InterInh;
+        info!("[3] kind = InterInh");
+    }
+    if keys.just_pressed(KeyCode::Digit4) {
+        edit.place_kind = NeuronKind::Modulator;
+        info!("[4] kind = Modulator");
+    }
+    if keys.just_pressed(KeyCode::Digit5) {
+        edit.place_kind = NeuronKind::Motor;
+        info!("[5] kind = Motor");
+    }
 }
+
+// ── Edit click handling ───────────────────────────────────────────────────────
+
+fn handle_edit_click(
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window>,
+    cam_q: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    mut grid: ResMut<GridRes>,
+    mut routes: ResMut<RoutesRes>,
+    mut sim: ResMut<Sim>,
+    mut edit: ResMut<EditState>,
+) {
+    if !edit.edit_mode {
+        return;
+    }
+    if !mouse.just_pressed(MouseButton::Left) {
+        return;
+    }
+
+    // Get cursor position
+    let cursor = match windows.get_single().ok().and_then(|w| w.cursor_position()) {
+        Some(c) => c,
+        None => return,
+    };
+
+    // Get camera
+    let Ok((camera, cam_transform)) = cam_q.get_single() else {
+        return;
+    };
+
+    // Ray from camera through cursor
+    let Ok(ray) = camera.viewport_to_world(cam_transform, cursor) else {
+        return;
+    };
+
+    // Intersect ray with horizontal plane at current layer
+    let plane_y = edit.layer as f32 * LAYER_PITCH;
+    let dir = *ray.direction;
+    if dir.y.abs() < 1e-6 {
+        return;
+    }
+    let t = (plane_y - ray.origin.y) / dir.y;
+    if t < 0.0 {
+        return;
+    }
+    let p = ray.origin + dir * t;
+
+    // Snap to cell
+    let cx = (p.x / CELL_PITCH).round() as i32;
+    let cy = (p.z / CELL_PITCH).round() as i32;
+    let cell = CellCoord::new(edit.layer, cx, cy);
+
+    let contents = grid.0.get(cell);
+
+    match edit.tool {
+        Tool::Place => {
+            if contents == CellContents::Empty {
+                let ok = {
+                    let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                    ops.place_neuron(cell, edit.place_kind)
+                };
+                match ok {
+                    Ok(_) => {
+                        info!("[Place] placed {:?} @ {:?}", edit.place_kind, cell);
+                        sim.recompile(&grid.0, &routes.0);
+                    }
+                    Err(e) => {
+                        warn!("[Place] error @ {:?}: {:?}", cell, e);
+                    }
+                }
+            } else {
+                warn!("[Place] cell {:?} is not empty ({:?})", cell, contents);
+            }
+        }
+
+        Tool::Connect => {
+            if !matches!(contents, CellContents::Neuron(_)) {
+                warn!("[Connect] cell {:?} is not a neuron", cell);
+                return;
+            }
+            match edit.connect_from {
+                None => {
+                    edit.connect_from = Some(cell);
+                    info!("[Connect] from {:?} — click target neuron", cell);
+                }
+                Some(from) if from == cell => {
+                    warn!("[Connect] same cell clicked twice, ignored");
+                }
+                Some(from) => {
+                    edit.connect_from = None;
+                    // Route
+                    let path = route_same_layer(&grid.0, &routes.0, from, cell);
+                    match path {
+                        None => {
+                            warn!("[Connect] no route from {:?} to {:?}", from, cell);
+                        }
+                        Some(path) => {
+                            let tree = PathTree::from_path(path).unwrap();
+                            let ok = {
+                                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                                ops.place_edge(tree, 1.0, 1.0, false, None)
+                            };
+                            match ok {
+                                Ok(_) => {
+                                    info!("[Connect] edge {:?} → {:?} placed", from, cell);
+                                    sim.recompile(&grid.0, &routes.0);
+                                }
+                                Err(e) => {
+                                    warn!("[Connect] place_edge error: {:?}", e);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Tool::Delete => {
+            if !matches!(contents, CellContents::Neuron(_)) {
+                warn!("[Delete] cell {:?} is not a neuron", cell);
+                return;
+            }
+            let result = {
+                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                ops.remove_neuron(cell)
+            };
+            match result {
+                Ok(impact) => {
+                    info!("[Delete] removed neuron @ {:?}, impact: {:?}", cell, impact);
+                    sim.recompile(&grid.0, &routes.0);
+                }
+                Err(e) => {
+                    warn!("[Delete] error @ {:?}: {:?}", cell, e);
+                }
+            }
+        }
+
+        Tool::Replace => {
+            if !matches!(contents, CellContents::Neuron(_)) {
+                warn!("[Replace] cell {:?} is not a neuron", cell);
+                return;
+            }
+            let result = {
+                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                ops.replace_kind(cell, edit.place_kind)
+            };
+            match result {
+                Ok(impact) => {
+                    info!(
+                        "[Replace] {:?} → {:?} @ {:?}, impact: {:?}",
+                        contents, edit.place_kind, cell, impact
+                    );
+                    sim.recompile(&grid.0, &routes.0);
+                }
+                Err(e) => {
+                    warn!("[Replace] error @ {:?}: {:?}", cell, e);
+                }
+            }
+        }
+    }
+}
+
+// ── Sim tick ──────────────────────────────────────────────────────────────────
 
 fn advance_sim(mut sim: ResMut<Sim>) {
     if sim.playing {
         sim.step(); // one tick per frame ≈ real time (dt = 1/60)
     }
 }
+
+// ── Activation glow ───────────────────────────────────────────────────────────
 
 /// Drive each neuron cube's emissive by its current activation, so active
 /// neurons glow. Keeps the type base-color; emissive scales with output.
@@ -177,10 +488,13 @@ fn color_by_activation(
     }
 }
 
+// ── Camera + light ────────────────────────────────────────────────────────────
+
 fn spawn_camera_and_light(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
         Transform::from_xyz(2.0, 12.0, 14.0).looking_at(Vec3::new(1.5, 0.0, 3.0), Vec3::Y),
+        MainCamera,
     ));
     commands.spawn((
         PointLight {

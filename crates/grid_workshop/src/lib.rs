@@ -14,6 +14,6 @@ pub use routing::{
     DemoteRecord, Edge, EdgeId, EdgeOps, KindReplaceError, KindReplaceImpact,
     NeuronPlaceError, NeuronRemovalImpact, NeuronRemoveError, OrganStatic, PathEndpoint, PathTree,
     PathTreeError, PlaceEdgeError, PrunedBranch, Routes, RoutesPlugin, RoutesRenderPlugin, RoutesRes,
-    to_module_json, SCHEMA_VERSION,
+    to_module_json, route_same_layer, SCHEMA_VERSION,
 };
 pub use eval::EvalTopology;
