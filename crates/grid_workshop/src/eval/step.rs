@@ -503,13 +503,9 @@ mod tests {
         let plastic_edge = (0..topo.edge_count)
             .find(|&e| topo.edge_plastic[e])
             .expect("at least one plastic edge");
-        // Override authored init weight to 0.1 so Hebbian growth is visible.
-        // (topology.rs currently hardcodes edge_init_w = 1.0 = Dale ceiling;
-        // once C-2 Edge gains an authored init_w field, this override goes away.)
-        // Hand-override the baseline below the Dale ceiling so Hebbian growth has
-        // headroom — otherwise w starts saturated and the η drive is canceled by
-        // the clamp. Same pattern as `manual_delay_shifts_signal_by_delay_ticks`,
-        // which hand-overrides edge_delay_ticks.
+        // This edge is authored with weight = 1.0 (Dale ceiling), so edge_init_w is also
+        // 1.0. Override it to 0.1 here so plastic_w starts with headroom for Hebbian growth;
+        // left at 1.0 the weight starts saturated and the η term is immediately clamped away.
         topo.edge_init_w[plastic_edge] = 0.1;
         let mut s = EvalState::new(&topo);
 
