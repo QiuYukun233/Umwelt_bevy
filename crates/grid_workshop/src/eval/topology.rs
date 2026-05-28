@@ -191,9 +191,8 @@ impl EvalTopology {
                 edge_from.push(from_idx);
                 edge_to.push(to_idx);
                 edge_kind.push(kind_code);
-                // edge.weight / edge.init_w: C-2 Edge has no scalar synaptic weight yet
-                // (Edge.thickness_d is a physical diameter, not a synaptic weight). When
-                // the workshop UI grows a weight control, wire it here. For now, 1.0.
+                // Task 3 wires edge.weight into edge_weight / edge_init_w here; the field
+                // now exists on Edge but compile() intentionally still pushes 1.0 until then.
                 edge_weight.push(1.0);
                 edge_attenuation.push(atten);
                 edge_delay_ticks.push(dticks);
