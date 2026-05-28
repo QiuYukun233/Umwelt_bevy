@@ -5,7 +5,7 @@ use crate::core::coord::CellCoord;
 use crate::core::grid::Grid;
 use crate::core::kind::NeuronKind;
 use crate::eval::puzzle::{Cmp, Expected, ParTarget, Puzzle};
-use crate::routing::{EdgeOps, Routes};
+use crate::routing::{EdgeId, EdgeOps, PathTree, Routes};
 
 /// Advance-motor channel: the "ant moves forward" output (behavioral framing).
 pub const SENSOR: CellCoord = CellCoord { layer: 0, x: 10, y: 0 };
@@ -64,6 +64,35 @@ pub fn damaged() -> (Grid, Routes, Puzzle) {
     (grid, routes, puzzle)
 }
 
+/// The intended winning route: ≈32 cells, routes around the wall's right end
+/// (gap at x=14), staying under the 41-cell budget. Proves solvability and
+/// defines par. Authored at d=1, weight=1.0 (a fixed excitatory edge).
+pub fn reference_solution(grid: &mut Grid, routes: &mut Routes) -> EdgeId {
+    let tree = PathTree::from_path(reference_path()).unwrap();
+    let mut ops = EdgeOps::new(grid, routes);
+    ops.place_edge(tree, 1.0, 1.0, false, None).unwrap()
+}
+
+fn reference_path() -> Vec<CellCoord> {
+    let mut p = Vec::new();
+    for y in 0..=11 {
+        p.push(CellCoord::new(0, 10, y)); // up the near column to just below the wall
+    }
+    for x in 11..=14 {
+        p.push(CellCoord::new(0, x, 11)); // sideways to clear the wall's right end
+    }
+    for y in 12..=13 {
+        p.push(CellCoord::new(0, 14, y)); // through the gap (x=14 is open)
+    }
+    for x in (10..=13).rev() {
+        p.push(CellCoord::new(0, x, 13)); // back to the motor column
+    }
+    for y in 14..=24 {
+        p.push(CellCoord::new(0, 10, y)); // up to the motor
+    }
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +111,21 @@ mod tests {
         assert_eq!(puzzle.sensors, vec![SENSOR]);
         assert_eq!(puzzle.motors, vec![MOTOR]);
         assert_eq!(puzzle.input_timeline.len(), 30);
+    }
+
+    #[test]
+    fn reference_route_passes_and_meets_par() {
+        use crate::eval::puzzle::run_puzzle;
+        let (mut grid, mut routes, puzzle) = damaged();
+        let _eid = reference_solution(&mut grid, &mut routes);
+        let result = run_puzzle(&puzzle, &grid, &routes);
+        assert!(
+            result.passed,
+            "reference should pass; fail_reason={:?}",
+            result.fail_reason
+        );
+        assert!(result.par_pass.volume_pass, "volume {} > par", result.static_cost.total_volume_um3);
+        assert!(result.par_pass.membrane_pass, "membrane {} > par", result.static_cost.total_membrane_um2);
+        assert!(result.par_pass.power_pass, "power over par");
     }
 }
