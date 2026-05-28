@@ -1,5 +1,20 @@
 //! First Zach-like puzzle: single-path attenuation repair.
 //! Spec: docs/superpowers/specs/2026-05-28-bevy-subsystem-first-puzzle-attenuation-repair-design.md
+//!
+//! Specimen — Repair: the fading signal.
+//! A severed neurite must be regrown. The graded signal decays electrotonically
+//! along its length: V(x) = V0 · e^(−x/λ). Route it too far and it arrives too
+//! faint to move the animal. The length constant λ was first measured in a living
+//! nerve fibre by Hodgkin & Rushton (1946), "The electrical constants of a
+//! crustacean nerve fibre". — passive cable theory.
+//!
+//! Honesty note: this inscription names the physics the puzzle embodies (passive
+//! cable attenuation along λ), NOT a claim about any neuron type. The motor is a
+//! graded (analog-clamp) node; the "advance" threshold is a behavioral reading
+//! imposed when interpreting the motor channel, not a property inside the neuron.
+//! McCulloch–Pitts threshold logic belongs to the (deferred) logic-gate puzzle,
+//! not here; Hodgkin–Huxley 1952 (active spikes) is a different regime — our
+//! signal is non-spiking.
 
 use crate::core::coord::CellCoord;
 use crate::core::grid::Grid;

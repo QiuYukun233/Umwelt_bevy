@@ -67,6 +67,12 @@ pub const LAMBDA_REF_UM: f32 = 300.0;
 /// d = D_REF_UM 时的传导速度 v₀。**PROVISIONAL** — 待求值层 dt 定后再定。
 /// v ∝ √d 比例锁死;0.3 这个绝对值是 game-feel 旋钮(被动 cable ≈ 0.03 m/s,主动 ≈ 1 m/s,
 /// 0.3 是折中)。见 ledger §C.3 PROVISIONAL 块。
+///
+/// MODEL FINDING (2026-05-28): at puzzle scale (5 μm cells, 16.7 ms ticks),
+/// conduction delay is sub-tick (~1000 cells per tick), so `delay_ms_to_ticks`
+/// is ~0 for any normal circuit. This model computes in the amplitude / slow-
+/// dynamics regime (attenuation, oscillation, inhibition, gating), NOT fine
+/// timing (coincidence / Reichardt detection). Don't design timing puzzles here.
 pub const V_REF_M_S: f32 = 0.3;
 
 /// 单神经元胞体体积(空间成本)。ESTIMATE: Kenyon cell d ≈ 5 μm 球体 = (π/6)·125 ≈ 65 μm³。
