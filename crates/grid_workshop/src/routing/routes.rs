@@ -50,6 +50,7 @@ impl Routes {
         grid: &Grid,
         tree: PathTree,
         thickness_d: f32,
+        weight: f32,
         plastic: bool,
         mod_source: Option<PathEndpoint>,
     ) -> Result<EdgeId, PlaceEdgeError> {
@@ -102,7 +103,7 @@ impl Routes {
                 .or_default()
                 .push(eid);
         }
-        let edge = Edge { tree, thickness_d, plastic, mod_source };
+        let edge = Edge { tree, thickness_d, weight, plastic, mod_source };
         self.edges.insert(eid, edge);
         Ok(eid)
     }
@@ -412,7 +413,7 @@ mod tests {
         ]);
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
-        let eid = r.place_edge(&grid, tree, 1.0, false, None).unwrap();
+        let eid = r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap();
         assert_eq!(r.edge_at_wire_cell(c(0, 1, 0)), Some(eid));
         assert_eq!(r.edges_at_endpoint(c(0, 0, 0)), &[eid]);
         assert_eq!(r.edges_at_endpoint(c(0, 2, 0)), &[eid]);
@@ -430,8 +431,8 @@ mod tests {
         let t1 = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let t2 = PathTree::from_path(vec![c(0, 2, 0), c(0, 3, 0), c(0, 4, 0)]).unwrap();
         let mut r = Routes::new();
-        let e1 = r.place_edge(&grid, t1, 1.0, false, None).unwrap();
-        let e2 = r.place_edge(&grid, t2, 1.0, false, None).unwrap();
+        let e1 = r.place_edge(&grid, t1, 1.0, 1.0, false, None).unwrap();
+        let e2 = r.place_edge(&grid, t2, 1.0, 1.0, false, None).unwrap();
         let i_endpoints = r.edges_at_endpoint(c(0, 2, 0));
         assert!(i_endpoints.contains(&e1));
         assert!(i_endpoints.contains(&e2));
@@ -447,7 +448,7 @@ mod tests {
         ]);
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0), c(0, 3, 0)]).unwrap();
         let mut r = Routes::new();
-        let eid = r.place_edge(&grid, tree, 1.0, false, None).unwrap();
+        let eid = r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap();
         assert_eq!(r.edge_at_wire_cell(c(0, 1, 0)), Some(eid));
         assert_eq!(r.edge_at_wire_cell(c(0, 2, 0)), Some(eid));
         assert_eq!(grid.get(c(0, 1, 0)), CellContents::Empty);
@@ -462,7 +463,7 @@ mod tests {
         let grid = neuron_grid_with(&[(c(0, 0, 0), NeuronKind::SensorOn)]);
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
-        let err = r.place_edge(&grid, tree, 1.0, false, None).unwrap_err();
+        let err = r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap_err();
         assert!(matches!(err, PlaceEdgeError::EndpointNotNeuron(_)));
     }
 
@@ -475,7 +476,7 @@ mod tests {
         ]);
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
-        let err = r.place_edge(&grid, tree, 1.0, false, None).unwrap_err();
+        let err = r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap_err();
         assert!(matches!(err, PlaceEdgeError::PathThroughNeuron(_)));
     }
 
@@ -491,9 +492,9 @@ mod tests {
         let t2 = PathTree::from_path(vec![c(0, 4, 0), c(0, 3, 0), c(0, 2, 0), c(0, 1, 0), c(0, 0, 0)])
             .unwrap();
         let mut r = Routes::new();
-        r.place_edge(&grid, t1, 1.0, false, None).unwrap();
+        r.place_edge(&grid, t1, 1.0, 1.0, false, None).unwrap();
         // Either PathThroughNeuron (passes through (0,2,0) neuron) or CellOccupied — both valid.
-        let err = r.place_edge(&grid, t2, 1.0, false, None).unwrap_err();
+        let err = r.place_edge(&grid, t2, 1.0, 1.0, false, None).unwrap_err();
         assert!(matches!(err, PlaceEdgeError::PathThroughNeuron(_) | PlaceEdgeError::CellOccupied { .. }));
     }
 
@@ -507,7 +508,7 @@ mod tests {
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
         let err = r
-            .place_edge(&grid, tree, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
+            .place_edge(&grid, tree, 1.0, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
             .unwrap_err();
         assert!(matches!(err, PlaceEdgeError::ModSourceNotModulator(_)));
     }
@@ -520,7 +521,7 @@ mod tests {
         ]);
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
-        let err = r.place_edge(&grid, tree, 0.0, false, None).unwrap_err();
+        let err = r.place_edge(&grid, tree, 0.0, 1.0, false, None).unwrap_err();
         assert!(matches!(err, PlaceEdgeError::InvalidThickness(_)));
     }
 
@@ -546,7 +547,7 @@ mod tests {
         let mut r = Routes::new();
         for i in 0..6 {
             let t = PathTree::from_path(vec![sources[i], neighbors[i], c(0, 0, 0)]).unwrap();
-            r.place_edge(&g, t, 1.0, false, None).unwrap();
+            r.place_edge(&g, t, 1.0, 1.0, false, None).unwrap();
         }
         assert_eq!(r.edges_at_endpoint(c(0, 0, 0)).len(), 6);
         r.validate_invariants(&g).unwrap();
@@ -557,7 +558,7 @@ mod tests {
             c(0, 3, 1), c(0, 2, 1), c(0, 1, 1), c(0, 1, 0), c(0, 0, 0),
         ])
         .unwrap();
-        let err = r.place_edge(&g, t7, 1.0, false, None).unwrap_err();
+        let err = r.place_edge(&g, t7, 1.0, 1.0, false, None).unwrap_err();
         assert!(matches!(err, PlaceEdgeError::CellOccupied { .. }));
     }
 
@@ -569,7 +570,7 @@ mod tests {
         ]);
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
-        let eid = r.place_edge(&grid, tree, 1.0, false, None).unwrap();
+        let eid = r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap();
         let removed = r.remove_edge(eid);
         assert!(removed.is_some());
         assert_eq!(r.edge_at_wire_cell(c(0, 1, 0)), None);
@@ -587,9 +588,9 @@ mod tests {
         let t1 = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let t2 = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
-        let e1 = r.place_edge(&grid, t1, 1.0, false, None).unwrap();
+        let e1 = r.place_edge(&grid, t1, 1.0, 1.0, false, None).unwrap();
         r.remove_edge(e1).unwrap();
-        let e2 = r.place_edge(&grid, t2, 1.0, false, None).unwrap();
+        let e2 = r.place_edge(&grid, t2, 1.0, 1.0, false, None).unwrap();
         assert_ne!(e1, e2);
     }
 
@@ -601,7 +602,7 @@ mod tests {
         ]);
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
-        let eid = r.place_edge(&grid, tree, 1.0, false, None).unwrap();
+        let eid = r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap();
 
         let impact = r.on_neuron_removed(c(0, 0, 0));
         assert_eq!(impact.removed_edges.len(), 1);
@@ -620,7 +621,7 @@ mod tests {
         let mut tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         tree.graft_branch(1, vec![c(0, 1, 1)]).unwrap();
         let mut r = Routes::new();
-        let eid = r.place_edge(&g, tree, 1.0, false, None).unwrap();
+        let eid = r.place_edge(&g, tree, 1.0, 1.0, false, None).unwrap();
 
         let impact = r.on_neuron_removed(c(0, 1, 1));
         assert!(impact.removed_edges.is_empty());
@@ -646,7 +647,7 @@ mod tests {
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
         let eid = r
-            .place_edge(&grid, tree, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
+            .place_edge(&grid, tree, 1.0, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
             .unwrap();
         assert!(r.get(eid).unwrap().plastic);
 
@@ -673,8 +674,8 @@ mod tests {
         let t1 = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let t2 = PathTree::from_path(vec![c(0, 2, 0), c(0, 3, 0), c(0, 4, 0)]).unwrap();
         let mut r = Routes::new();
-        let e1 = r.place_edge(&grid, t1, 1.0, false, None).unwrap();
-        let e2 = r.place_edge(&grid, t2, 1.0, false, None).unwrap();
+        let e1 = r.place_edge(&grid, t1, 1.0, 1.0, false, None).unwrap();
+        let e2 = r.place_edge(&grid, t2, 1.0, 1.0, false, None).unwrap();
 
         let impact = r.on_neuron_removed(c(0, 2, 0));
         let removed_ids: Vec<_> = impact.removed_edges.iter().map(|(i, _)| *i).collect();
@@ -693,7 +694,7 @@ mod tests {
         ]);
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
-        let err = r.place_edge(&grid, tree, 1.0, true, None).unwrap_err();
+        let err = r.place_edge(&grid, tree, 1.0, 1.0, true, None).unwrap_err();
         assert!(matches!(err, PlaceEdgeError::PlasticModSourceMismatch { plastic: true, has_mod_source: false }));
     }
 
@@ -707,7 +708,7 @@ mod tests {
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
         let err = r
-            .place_edge(&grid, tree, 1.0, false, Some(PathEndpoint(c(0, 5, 0))))
+            .place_edge(&grid, tree, 1.0, 1.0, false, Some(PathEndpoint(c(0, 5, 0))))
             .unwrap_err();
         assert!(matches!(err, PlaceEdgeError::PlasticModSourceMismatch { plastic: false, has_mod_source: true }));
     }
@@ -722,7 +723,7 @@ mod tests {
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
         let eid = r
-            .place_edge(&grid, tree, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
+            .place_edge(&grid, tree, 1.0, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
             .unwrap();
 
         let impact = r.on_neuron_kind_replaced(c(0, 5, 0), NeuronKind::Modulator, NeuronKind::InterExc);
@@ -745,7 +746,7 @@ mod tests {
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
         let eid = r
-            .place_edge(&grid, tree, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
+            .place_edge(&grid, tree, 1.0, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
             .unwrap();
         let impact = r.on_neuron_kind_replaced(c(0, 5, 0), NeuronKind::Modulator, NeuronKind::Modulator);
         assert!(impact.demoted_plastic.is_empty());
@@ -760,7 +761,7 @@ mod tests {
         ]);
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let mut r = Routes::new();
-        r.place_edge(&grid, tree, 1.0, false, None).unwrap();
+        r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap();
         let impact = r.on_neuron_kind_replaced(c(0, 0, 0), NeuronKind::SensorOn, NeuronKind::InterExc);
         assert!(impact.demoted_plastic.is_empty());
     }

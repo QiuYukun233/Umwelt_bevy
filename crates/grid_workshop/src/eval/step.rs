@@ -323,7 +323,7 @@ mod tests {
             CellCoord::new(0, 1, 0),
             CellCoord::new(0, 2, 0),
         ]).unwrap();
-        ops.place_edge(tree, 1.0, false, None).unwrap();
+        ops.place_edge(tree, 1.0, 1.0, false, None).unwrap();
         (grid, routes)
     }
 
@@ -385,7 +385,7 @@ mod tests {
             CellCoord::new(0, 2, 0),
         ])
         .unwrap();
-        ops.place_edge(tree, 1.0, false, None).unwrap();
+        ops.place_edge(tree, 1.0, 1.0, false, None).unwrap();
 
         let topo = EvalTopology::compile(&grid, &routes);
         assert_eq!(topo.edge_delay_ticks[0], 0, "default edge has 0 ms delay");
@@ -395,6 +395,64 @@ mod tests {
         }
         let inter_idx = topo.eval_order[0];
         assert!(s.output[inter_idx] > 0.0);
+    }
+
+    #[test]
+    fn inter_exc_is_a_functional_leaky_neuron() {
+        // Minimal real neuron: one clamped sensor drives one excitatory
+        // interneuron. The neuron integrates a step input gradually, then
+        // discharges when the input is removed.
+        let mut grid = Grid::default();
+        let mut routes = Routes::new();
+        let mut ops = EdgeOps::new(&mut grid, &mut routes);
+        ops.place_neuron(CellCoord::new(0, 0, 0), NeuronKind::SensorOn)
+            .unwrap();
+        ops.place_neuron(CellCoord::new(0, 2, 0), NeuronKind::InterExc)
+            .unwrap();
+        let tree = PathTree::from_path(vec![
+            CellCoord::new(0, 0, 0),
+            CellCoord::new(0, 1, 0),
+            CellCoord::new(0, 2, 0),
+        ])
+        .unwrap();
+        ops.place_edge(tree, 1.0, 1.0, false, None).unwrap();
+
+        let topo = EvalTopology::compile(&grid, &routes);
+        let inter_idx = topo.eval_order[0];
+        let mut s = EvalState::new(&topo);
+
+        step_eval(&topo, &mut s, &[1.0]);
+        let first_tick = s.output[inter_idx];
+        assert!(
+            first_tick > 0.0 && first_tick < 0.01,
+            "tau should make the first response small, got {first_tick}"
+        );
+
+        for _ in 1..60 {
+            step_eval(&topo, &mut s, &[1.0]);
+        }
+        let after_one_second = s.output[inter_idx];
+        assert!(
+            after_one_second > first_tick,
+            "constant input should charge the neuron"
+        );
+        assert!(
+            after_one_second < 0.5,
+            "tau=3s should not saturate in one second, got {after_one_second}"
+        );
+
+        for _ in 0..120 {
+            step_eval(&topo, &mut s, &[0.0]);
+        }
+        let after_release = s.output[inter_idx];
+        assert!(
+            after_release < after_one_second * 0.6,
+            "removing input should discharge the neuron: before={after_one_second}, after={after_release}"
+        );
+        assert!(
+            (0.0..=1.0).contains(&after_release),
+            "graded output stays in [0,1]"
+        );
     }
 
     #[test]
@@ -415,7 +473,7 @@ mod tests {
             CellCoord::new(0, 2, 0),
         ])
         .unwrap();
-        ops.place_edge(tree, 1.0, false, None).unwrap();
+        ops.place_edge(tree, 1.0, 1.0, false, None).unwrap();
 
         let mut topo = EvalTopology::compile(&grid, &routes);
         topo.edge_delay_ticks[0] = 6;
@@ -472,7 +530,7 @@ mod tests {
             CellCoord::new(0, 4, 0),
         ])
         .unwrap();
-        ops.place_edge(path_to_mod, 1.0, false, None).unwrap();
+        ops.place_edge(path_to_mod, 1.0, 1.0, false, None).unwrap();
         // Path B: sensor → inter_exc, plastic, bound to modulator at (0,4,0).
         let path_to_inter = PathTree::from_path(vec![
             CellCoord::new(0, 0, 0),
@@ -485,6 +543,7 @@ mod tests {
         ops.place_edge(
             path_to_inter,
             1.0,
+            1.0,
             true,
             Some(PathEndpoint(CellCoord::new(0, 4, 0))),
         )
@@ -496,7 +555,7 @@ mod tests {
             CellCoord::new(0, 2, 2),
         ])
         .unwrap();
-        ops.place_edge(path_to_motor, 1.0, false, None).unwrap();
+        ops.place_edge(path_to_motor, 1.0, 1.0, false, None).unwrap();
 
         let mut topo = EvalTopology::compile(&grid, &routes);
         let plastic_edge = (0..topo.edge_count)

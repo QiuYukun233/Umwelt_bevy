@@ -49,7 +49,7 @@ fn build_scene(
     ])
     .unwrap();
     t1.graft_branch(2, vec![CellCoord::new(0, 2, 1), CellCoord::new(0, 2, 2)]).unwrap();
-    demo.forked = Some(ops.place_edge(t1, 1.0, false, None).unwrap());
+    demo.forked = Some(ops.place_edge(t1, 1.0, 1.0, false, None).unwrap());
 
     let t2 = PathTree::from_path(vec![
         CellCoord::new(0, -2, 0),
@@ -58,7 +58,7 @@ fn build_scene(
     ])
     .unwrap();
     demo.plastic = Some(
-        ops.place_edge(t2, 1.0, true, Some(PathEndpoint(CellCoord::new(0, 6, 2))))
+        ops.place_edge(t2, 1.0, 1.0, true, Some(PathEndpoint(CellCoord::new(0, 6, 2))))
             .unwrap(),
     );
 }

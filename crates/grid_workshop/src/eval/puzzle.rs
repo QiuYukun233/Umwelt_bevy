@@ -261,14 +261,14 @@ mod tests {
                 CellCoord::new(0, 2, 0),
             ])
             .unwrap();
-            ops.place_edge(tree1, 1.0, false, None).unwrap();
+            ops.place_edge(tree1, 1.0, 1.0, false, None).unwrap();
             let tree2 = PathTree::from_path(vec![
                 CellCoord::new(0, 2, 0),
                 CellCoord::new(0, 3, 0),
                 CellCoord::new(0, 4, 0),
             ])
             .unwrap();
-            ops.place_edge(tree2, 1.0, false, None).unwrap();
+            ops.place_edge(tree2, 1.0, 1.0, false, None).unwrap();
         }
 
         let mut input_timeline: Vec<Vec<f32>> = Vec::with_capacity(120);

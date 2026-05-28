@@ -43,7 +43,7 @@ fn edge_ops_round_trip_through_app() {
                 CellCoord::new(0, 2, 0),
             ])
             .unwrap();
-            ops.place_edge(t, 1.0, false, None).unwrap();
+            ops.place_edge(t, 1.0, 1.0, false, None).unwrap();
         }
 
         world.resource_mut::<GridRes>().0 = grid_inner;

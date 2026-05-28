@@ -147,7 +147,7 @@ mod tests {
             vec![CellCoord::new(0, 2, 1), CellCoord::new(0, 2, 2)],
         )
         .unwrap();
-        ops.place_edge(tree, 1.0, false, None).unwrap();
+        ops.place_edge(tree, 1.0, 1.0, false, None).unwrap();
 
         let json = to_module_json(&grid, &routes);
         let v = parse(&json);

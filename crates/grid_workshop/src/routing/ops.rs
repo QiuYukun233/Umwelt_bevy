@@ -81,11 +81,12 @@ impl<'a> EdgeOps<'a> {
         &mut self,
         tree: PathTree,
         thickness_d: f32,
+        weight: f32,
         plastic: bool,
         mod_source: Option<PathEndpoint>,
     ) -> Result<EdgeId, PlaceEdgeError> {
         self.routes
-            .place_edge(self.grid, tree, thickness_d, plastic, mod_source)
+            .place_edge(self.grid, tree, thickness_d, weight, plastic, mod_source)
     }
 
     pub fn remove_edge(&mut self, eid: EdgeId) -> Option<Edge> {
@@ -120,7 +121,7 @@ mod tests {
             ops.place_neuron(c(0, 0, 0), NeuronKind::SensorOn).unwrap();
             ops.place_neuron(c(0, 2, 0), NeuronKind::Motor).unwrap();
             let t = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
-            ops.place_edge(t, 1.0, false, None).unwrap();
+            ops.place_edge(t, 1.0, 1.0, false, None).unwrap();
             let impact = ops.remove_neuron(c(0, 0, 0)).unwrap();
             assert_eq!(impact.removed_edges.len(), 1);
         }
@@ -138,7 +139,7 @@ mod tests {
         ops.place_neuron(c(0, 5, 0), NeuronKind::Modulator).unwrap();
         let t = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let _eid = ops
-            .place_edge(t, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
+            .place_edge(t, 1.0, 1.0, true, Some(PathEndpoint(c(0, 5, 0))))
             .unwrap();
         let impact = ops.replace_kind(c(0, 5, 0), NeuronKind::InterExc).unwrap();
         assert_eq!(impact.demoted_plastic.len(), 1);

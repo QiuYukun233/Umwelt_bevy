@@ -334,7 +334,7 @@ mod tests {
         .unwrap();
         tree.graft_branch(2, vec![CellCoord::new(0, 2, 1), CellCoord::new(0, 2, 2)])
             .unwrap();
-        ops.place_edge(tree, 1.0, false, None).unwrap();
+        ops.place_edge(tree, 1.0, 1.0, false, None).unwrap();
 
         let topo = EvalTopology::compile(&grid, &routes);
         assert_eq!(topo.edge_count, 2);

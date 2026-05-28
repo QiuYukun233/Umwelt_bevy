@@ -8,6 +8,9 @@ pub struct Edge {
     pub tree: PathTree,
     /// 真实单位 μm;C-2 只存,√d 物理在 C-4 编译时展开(宪法 §4)。
     pub thickness_d: f32,
+    /// 玩家授权的突触权重(magnitude-only)。固定边 ∈ [0.1, 1.0];可塑边 ∈ [0, 1]
+    /// (单值同时充当先天 baseline 与 tick-0 起点)。符号由源神经元类型定,不进 weight。
+    pub weight: f32,
     pub plastic: bool,
     /// None → 固定连接;Some(coord) → 可塑且绑该 modulator。
     pub mod_source: Option<PathEndpoint>,
@@ -78,6 +81,7 @@ mod tests {
         let e = Edge {
             tree,
             thickness_d: 1.0,
+            weight: 1.0,
             plastic: false,
             mod_source: None,
         };

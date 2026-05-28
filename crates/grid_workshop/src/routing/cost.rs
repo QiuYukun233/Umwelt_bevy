@@ -217,7 +217,7 @@ mod tests {
 
     fn simple_edge() -> Edge {
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
-        Edge { tree, thickness_d: biology::D_REF_UM, plastic: false, mod_source: None }
+        Edge { tree, thickness_d: biology::D_REF_UM, weight: 1.0, plastic: false, mod_source: None }
     }
 
     fn simple_grid_with_two_neurons() -> Grid {
@@ -298,7 +298,7 @@ mod tests {
         let mut routes = Routes::new();
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         routes
-            .place_edge(&grid, tree, biology::D_REF_UM, false, None)
+            .place_edge(&grid, tree, biology::D_REF_UM, 1.0, false, None)
             .unwrap();
 
         let s = routes.organ_static(&grid);
@@ -335,7 +335,7 @@ mod tests {
         grid.place(c(0, 1, 0), CellContents::Neuron(NeuronKind::Motor)).unwrap();
         let mut routes_short = Routes::new();
         let short = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0)]).unwrap();
-        routes_short.place_edge(&grid, short, biology::D_REF_UM, false, None).unwrap();
+        routes_short.place_edge(&grid, short, biology::D_REF_UM, 1.0, false, None).unwrap();
         let s_short = routes_short.organ_static(&grid);
         let hull_short = s_short.per_layer_hull_um2[&0];
 
@@ -351,7 +351,7 @@ mod tests {
             c(0, 4, 0), c(0, 3, 0), c(0, 2, 0), c(0, 1, 0),
         ])
         .unwrap();
-        routes_long.place_edge(&grid2, long, biology::D_REF_UM, false, None).unwrap();
+        routes_long.place_edge(&grid2, long, biology::D_REF_UM, 1.0, false, None).unwrap();
         let s_long = routes_long.organ_static(&grid2);
         let hull_long = s_long.per_layer_hull_um2[&0];
         assert!(hull_long > hull_short);

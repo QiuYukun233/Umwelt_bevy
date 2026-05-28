@@ -40,7 +40,7 @@ fn build_scene(mut grid: ResMut<GridRes>, mut routes: ResMut<RoutesRes>) {
     .unwrap();
     tree.graft_branch(2, vec![CellCoord::new(0, 2, 1), CellCoord::new(0, 2, 2)])
         .unwrap();
-    ops.place_edge(tree, 1.0, false, None).unwrap();
+    ops.place_edge(tree, 1.0, 1.0, false, None).unwrap();
 }
 
 fn emit_json(grid: Res<GridRes>, routes: Res<RoutesRes>) {

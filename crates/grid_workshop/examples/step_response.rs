@@ -35,14 +35,14 @@ fn build_scene(mut grid: ResMut<GridRes>, mut routes: ResMut<RoutesRes>) {
         CellCoord::new(0, 2, 0),
     ])
     .unwrap();
-    ops.place_edge(t1, 1.0, false, None).unwrap();
+    ops.place_edge(t1, 1.0, 1.0, false, None).unwrap();
     let t2 = PathTree::from_path(vec![
         CellCoord::new(0, 2, 0),
         CellCoord::new(0, 3, 0),
         CellCoord::new(0, 4, 0),
     ])
     .unwrap();
-    ops.place_edge(t2, 1.0, false, None).unwrap();
+    ops.place_edge(t2, 1.0, 1.0, false, None).unwrap();
 }
 
 fn run_demo(grid: Res<GridRes>, routes: Res<RoutesRes>) {

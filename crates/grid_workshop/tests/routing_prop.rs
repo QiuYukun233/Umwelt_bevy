@@ -98,7 +98,7 @@ proptest! {
                         };
                         let mod_src = plastic_with_mod.map(|c| PathEndpoint(to_coord(c)));
                         let plastic = mod_src.is_some();
-                        let _ = e.place_edge(tree, 1.0, plastic, mod_src);
+                        let _ = e.place_edge(tree, 1.0, 1.0, plastic, mod_src);
                     }
                     Op::ReplaceKind { coord, new_kind } => {
                         let _ = e.replace_kind(to_coord(coord), new_kind.into());
