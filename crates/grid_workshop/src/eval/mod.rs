@@ -7,6 +7,7 @@
 pub mod topology;
 pub mod step;
 pub mod puzzle;
+pub mod puzzles;
 
 pub use topology::EvalTopology;
 pub use step::{EvalState, step_eval};

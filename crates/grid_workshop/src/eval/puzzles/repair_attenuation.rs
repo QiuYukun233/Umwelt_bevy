@@ -1,0 +1,86 @@
+//! First Zach-like puzzle: single-path attenuation repair.
+//! Spec: docs/superpowers/specs/2026-05-28-bevy-subsystem-first-puzzle-attenuation-repair-design.md
+
+use crate::core::coord::CellCoord;
+use crate::core::grid::Grid;
+use crate::core::kind::NeuronKind;
+use crate::eval::puzzle::{Cmp, Expected, ParTarget, Puzzle};
+use crate::routing::{EdgeOps, Routes};
+
+/// Advance-motor channel: the "ant moves forward" output (behavioral framing).
+pub const SENSOR: CellCoord = CellCoord { layer: 0, x: 10, y: 0 };
+pub const MOTOR: CellCoord = CellCoord { layer: 0, x: 10, y: 24 };
+
+/// Build the DAMAGED scenario: sensor, advance-motor, and an inert-neuron wall
+/// blocking the straight corridor. The original axon is absent — the player
+/// repairs it. (v1 obstacle representation: inert InterExc neurons. Their
+/// metabolism is included in the absolute reported cost — a v1-representation
+/// artifact; the par comparison is unaffected because the wall is identical in
+/// every attempt. A proper Blocked cell type is the upgrade path.)
+pub fn damaged() -> (Grid, Routes, Puzzle) {
+    let mut grid = Grid::default();
+    let mut routes = Routes::new();
+    {
+        let mut ops = EdgeOps::new(&mut grid, &mut routes);
+        ops.place_neuron(SENSOR, NeuronKind::SensorOn).unwrap();
+        ops.place_neuron(MOTOR, NeuronKind::Motor).unwrap();
+        for x in 7..=13 {
+            ops.place_neuron(CellCoord::new(0, x, 12), NeuronKind::InterExc)
+                .unwrap();
+        }
+    }
+
+    // One positive case: 5 silent ticks then 25 ticks of full sensor drive.
+    // The motor is instantaneous (delay 0), so it reaches `attenuation` at the
+    // first pulse tick; EXISTS-satisfied ThresholdByTick::Ge passes iff atten >= 0.5.
+    let mut input_timeline: Vec<Vec<f32>> = Vec::with_capacity(30);
+    for _ in 0..5 {
+        input_timeline.push(vec![0.0]);
+    }
+    for _ in 5..30 {
+        input_timeline.push(vec![1.0]);
+    }
+
+    let puzzle = Puzzle {
+        sensors: vec![SENSOR],
+        motors: vec![MOTOR],
+        input_timeline,
+        expected: Expected::ThresholdByTick {
+            motor_idx: 0,
+            by_tick: 29,
+            value: 0.5,
+            op: Cmp::Ge,
+        },
+        // par set to give the d=1 reference route margin while punishing the
+        // d-thickening escape (a d>=2 long route blows membrane/volume/power).
+        // A calibration test (Task 3) prints exact reference figures.
+        par: ParTarget {
+            total_volume_um3: 800.0,
+            total_membrane_um2: 1350.0,
+            total_power_pj_s: 2500.0,
+        },
+    };
+
+    (grid, routes, puzzle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::kind::CellContents;
+
+    #[test]
+    fn damaged_builds_body_and_wall_without_repair_edge() {
+        let (grid, routes, puzzle) = damaged();
+        assert_eq!(grid.get(SENSOR), CellContents::Neuron(NeuronKind::SensorOn));
+        assert_eq!(grid.get(MOTOR), CellContents::Neuron(NeuronKind::Motor));
+        assert_eq!(
+            grid.get(CellCoord::new(0, 10, 12)),
+            CellContents::Neuron(NeuronKind::InterExc)
+        );
+        assert_eq!(routes.edges().count(), 0);
+        assert_eq!(puzzle.sensors, vec![SENSOR]);
+        assert_eq!(puzzle.motors, vec![MOTOR]);
+        assert_eq!(puzzle.input_timeline.len(), 30);
+    }
+}
