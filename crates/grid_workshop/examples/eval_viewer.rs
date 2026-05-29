@@ -23,8 +23,8 @@ use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::{
-    route_same_layer, CellContents, CellCoord, EdgeOps, GridPlugin, GridRes, NeuronKind, PathTree,
-    RoutesPlugin, RoutesRenderPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
+    route_same_layer, CellContents, CellCoord, EdgeId, EdgeOps, GridPlugin, GridRes, NeuronKind,
+    PathTree, RoutesPlugin, RoutesRenderPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
 };
 
 // ── Sim resource ──────────────────────────────────────────────────────────────
@@ -55,11 +55,18 @@ impl Sim {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
+    Select,
     Place,
     Connect,
     Delete,
     Replace,
     Move,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Neuron(CellCoord),
+    Edge(EdgeId),
 }
 
 #[derive(Resource)]
@@ -70,6 +77,7 @@ struct EditState {
     place_kind: NeuronKind,
     connect_from: Option<CellCoord>,
     move_from: Option<CellCoord>,
+    selected: Option<Selection>,
 }
 
 impl Default for EditState {
@@ -77,10 +85,11 @@ impl Default for EditState {
         Self {
             edit_mode: false,
             layer: 0,
-            tool: Tool::Place,
+            tool: Tool::Select,
             place_kind: NeuronKind::SensorOn,
             connect_from: None,
             move_from: None,
+            selected: None,
         }
     }
 }
@@ -117,6 +126,25 @@ fn movability_reason(routes: &grid_workshop::Routes, src: CellCoord) -> Option<S
     None
 }
 
+// ── Color helpers ─────────────────────────────────────────────────────────────
+
+fn kind_color(kind: NeuronKind) -> egui::Color32 {
+    match kind {
+        NeuronKind::SensorOn => egui::Color32::from_rgb(0xD8, 0xB0, 0x60),
+        NeuronKind::InterExc => egui::Color32::from_rgb(0x8F, 0xAE, 0x58),
+        NeuronKind::InterInh => egui::Color32::from_rgb(0xC8, 0x70, 0x50),
+        NeuronKind::Modulator => egui::Color32::from_rgb(0xA8, 0x90, 0xBC),
+        NeuronKind::Motor => egui::Color32::from_rgb(0xC6, 0x8A, 0x5E),
+    }
+}
+
+/// Same palette as a bevy Color for 3D rendering.
+#[allow(dead_code)]
+fn kind_color_bevy(kind: NeuronKind) -> Color {
+    let c = kind_color(kind);
+    Color::srgb(c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0)
+}
+
 // ── Camera marker + saved view ────────────────────────────────────────────────
 
 #[derive(Component)]
@@ -142,6 +170,7 @@ fn main() {
             Update,
             (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
         )
+        .add_systems(Update, ui_left_panel)
         .add_systems(Update, ui_top_bar)
         .run();
 }
@@ -361,12 +390,16 @@ fn handle_edit_click(
     mut sim: ResMut<Sim>,
     mut edit: ResMut<EditState>,
     mut cost: ResMut<CostReadout>,
+    mut contexts: EguiContexts,
 ) {
     if !edit.edit_mode {
         return;
     }
     if !mouse.just_pressed(MouseButton::Left) {
         return;
+    }
+    if contexts.ctx_mut().wants_pointer_input() {
+        return; // egui consumed this click
     }
 
     // Get cursor position
@@ -405,6 +438,14 @@ fn handle_edit_click(
     let contents = grid.0.get(cell);
 
     match edit.tool {
+        Tool::Select => {
+            edit.selected = match contents {
+                CellContents::Neuron(_) => Some(Selection::Neuron(cell)),
+                _ => routes.0.edge_at_wire_cell(cell).map(Selection::Edge),
+            };
+            info!("[Select] {:?}", edit.selected);
+        }
+
         Tool::Place => {
             if contents == CellContents::Empty {
                 let ok = {
@@ -627,6 +668,43 @@ fn color_by_activation(
         let k = act * 3.0;
         m.emissive = LinearRgba::rgb(base.red * k, base.green * k, base.blue * k);
     }
+}
+
+// ── egui left panel ───────────────────────────────────────────────────────────
+
+fn ui_left_panel(mut contexts: EguiContexts, mut edit: ResMut<EditState>) {
+    egui::SidePanel::left("left_panel").show(contexts.ctx_mut(), |ui| {
+        ui.heading("Tools");
+        for (tool, label) in [
+            (Tool::Select, "Select"),
+            (Tool::Place, "Place"),
+            (Tool::Connect, "Connect"),
+            (Tool::Delete, "Delete"),
+            (Tool::Move, "Move"),
+            (Tool::Replace, "Replace"),
+        ] {
+            if ui.selectable_label(edit.tool == tool, label).clicked() {
+                edit.tool = tool;
+                edit.connect_from = None;
+                edit.move_from = None;
+            }
+        }
+        ui.separator();
+        ui.heading("Type");
+        for (kind, label) in [
+            (NeuronKind::SensorOn, "sensor"),
+            (NeuronKind::InterExc, "inter+"),
+            (NeuronKind::InterInh, "inter-"),
+            (NeuronKind::Modulator, "modulator"),
+            (NeuronKind::Motor, "motor"),
+        ] {
+            let selected = edit.place_kind == kind;
+            let text = egui::RichText::new(label).color(kind_color(kind));
+            if ui.selectable_label(selected, text).clicked() {
+                edit.place_kind = kind;
+            }
+        }
+    });
 }
 
 // ── egui top bar ──────────────────────────────────────────────────────────────
