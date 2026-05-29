@@ -1,9 +1,9 @@
 //! Rough dev viewer — NOT product UI. Gray-box, unpolished, on purpose.
 //! Purpose: see the circuit AND watch its dynamics tick-by-tick (an oscillator
 //! oscillating, a chain ramping), with simple playback + a three-axis cost readout.
-//! Reuses GridRenderPlugin (neuron cubes) + RoutesRenderPlugin (edge gizmos);
-//! adds: a Sim resource that steps the eval layer, activation-driven FILL color
-//! on neuron cubes (not glow), and the egui UI below.
+//! Reuses GridRenderPlugin (neuron cubes); wires are drawn ON THE LATTICE STRUTS
+//! by `draw_struts` (min-corner polylines, NOT center-to-center). RoutesRenderPlugin
+//! is NOT used. Also: activation-driven FILL color on neuron cubes (not glow), egui UI.
 //!
 //! Primary UI: egui top bar (Play/Pause/Step/Reset, Edit/View toggle, cost) and
 //!             egui left panel (tool buttons, neuron-type buttons).
@@ -28,7 +28,7 @@ use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::{
     route_same_layer, CellContents, CellCoord, EdgeId, EdgeOps, GridPlugin, GridRes, NeuronKind,
-    PathTree, RoutesPlugin, RoutesRenderPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
+    PathTree, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
 };
 
 // ── Sim resource ──────────────────────────────────────────────────────────────
@@ -165,7 +165,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(EguiPlugin)
-        .add_plugins((GridPlugin, GridRenderPlugin, RoutesPlugin, RoutesRenderPlugin))
+        .add_plugins((GridPlugin, GridRenderPlugin, RoutesPlugin))
         .init_resource::<EditState>()
         .init_resource::<CostReadout>()
         .add_systems(Startup, (build_scene, spawn_camera_and_light))
@@ -175,6 +175,7 @@ fn main() {
         )
         .add_systems(Update, draw_lattice)
         .add_systems(Update, draw_neuron_outlines)
+        .add_systems(Update, draw_struts)
         .add_systems(Update, (ui_top_bar, ui_left_panel).before(handle_edit_click))
         .run();
 }
@@ -685,6 +686,38 @@ fn color_by_activation(
         let k = floor + (1.0 - floor) * act;
         m.base_color = Color::srgb(base.red * k, base.green * k, base.blue * k);
         m.emissive = LinearRgba::BLACK; // ensure no glow remains
+    }
+}
+
+// ── Strut wire rendering ──────────────────────────────────────────────────────
+
+/// Min-corner of a cell in world space (rides the lattice corner lattice, NOT
+/// the cell center). Two adjacent cells' min-corners differ by exactly one
+/// strut, so a cell path lifts to a strut-connected polyline.
+fn cell_min_corner(c: CellCoord) -> Vec3 {
+    c.to_world() - Vec3::new(CELL_PITCH * 0.5, LAYER_PITCH * 0.5, CELL_PITCH * 0.5)
+}
+
+/// Draw each edge's path as a polyline ON THE STRUTS (min-corner nodes), with
+/// short stubs from the endpoint neuron centers onto the strut grid. Colored by
+/// the source neuron's type. NOT center-to-center (that is the rejected look).
+fn draw_struts(routes: Res<RoutesRes>, grid: Res<GridRes>, mut gizmos: Gizmos) {
+    for (_eid, edge) in routes.0.edges() {
+        let cells = edge.tree.cells();
+        if cells.len() < 2 {
+            continue;
+        }
+        let color = match grid.0.get(edge.tree.root()) {
+            CellContents::Neuron(k) => kind_color_bevy(k),
+            _ => Color::srgb(0.7, 0.7, 0.7),
+        };
+        let mut pts: Vec<Vec3> = Vec::with_capacity(cells.len() + 2);
+        pts.push(cells[0].to_world()); // stub from source center
+        for c in cells {
+            pts.push(cell_min_corner(*c));
+        }
+        pts.push(cells[cells.len() - 1].to_world()); // stub to target center
+        gizmos.linestrip(pts, color);
     }
 }
 
