@@ -169,6 +169,7 @@ fn main() {
         .init_resource::<EditState>()
         .init_resource::<CostReadout>()
         .add_systems(Startup, (build_scene, spawn_camera_and_light))
+        .add_systems(Update, sync_edit_camera)
         .add_systems(
             Update,
             (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
@@ -283,39 +284,11 @@ fn handle_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut sim: ResMut<Sim>,
     mut edit: ResMut<EditState>,
-    mut cam_q: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
-    persp: Option<Res<PerspectiveView>>,
-    mut commands: Commands,
 ) {
-    // --- Tab: toggle edit mode and swap camera ---
+    // --- Tab: toggle edit mode; camera swap is handled by sync_edit_camera ---
     if keys.just_pressed(KeyCode::Tab) {
         edit.edit_mode = !edit.edit_mode;
-        if let Ok((mut cam_tf, mut proj)) = cam_q.get_single_mut() {
-            if edit.edit_mode {
-                // Save perspective transform (only on first toggle in; if resource exists, skip)
-                if persp.is_none() {
-                    commands.insert_resource(PerspectiveView {
-                        transform: *cam_tf,
-                    });
-                }
-                // Top-down orthographic: position high above current layer, look straight down
-                let plane_y = edit.layer as f32 * LAYER_PITCH;
-                *cam_tf = Transform::from_xyz(0.0, plane_y + 200.0, 0.0)
-                    .looking_at(Vec3::new(0.0, plane_y, 0.0), Vec3::Z);
-                *proj = Projection::Orthographic(OrthographicProjection {
-                    scale: 15.0, // ~30 cells across at 1.0 pitch-per-cell
-                    ..OrthographicProjection::default_3d()
-                });
-                info!("[Tab] edit mode ON  layer={}", edit.layer);
-            } else {
-                // Restore perspective
-                if let Some(saved) = persp {
-                    *cam_tf = saved.transform;
-                }
-                *proj = Projection::default();
-                info!("[Tab] edit mode OFF (view)");
-            }
-        }
+        info!("[Tab] edit_mode = {}", edit.edit_mode);
     }
 
     // --- Sim controls (work in both modes) ---
@@ -395,6 +368,42 @@ fn handle_keys(
     if keys.just_pressed(KeyCode::BracketLeft) {
         edit.layer -= 1;
         info!("[[] layer = {}", edit.layer);
+    }
+}
+
+/// Swap the camera to top-down orthographic in edit mode and back to the saved
+/// perspective in view mode. Driven by changes to `edit.edit_mode`, so BOTH the
+/// Tab key and the egui Edit/View buttons trigger it. Uses a Local to detect the
+/// transition (a one-frame lag is fine).
+fn sync_edit_camera(
+    edit: Res<EditState>,
+    mut last: Local<Option<bool>>,
+    mut cam_q: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
+    persp: Option<Res<PerspectiveView>>,
+    mut commands: Commands,
+) {
+    if *last == Some(edit.edit_mode) {
+        return;
+    }
+    *last = Some(edit.edit_mode);
+    let Ok((mut cam_tf, mut proj)) = cam_q.get_single_mut() else {
+        return;
+    };
+    if edit.edit_mode {
+        // Save the perspective transform once, the first time we enter edit mode.
+        if persp.is_none() {
+            commands.insert_resource(PerspectiveView { transform: *cam_tf });
+        }
+        let plane_y = edit.layer as f32 * LAYER_PITCH;
+        *cam_tf = Transform::from_xyz(0.0, plane_y + 200.0, 0.0)
+            .looking_at(Vec3::new(0.0, plane_y, 0.0), Vec3::Z);
+        *proj = Projection::Orthographic(OrthographicProjection {
+            scale: 15.0,
+            ..OrthographicProjection::default_3d()
+        });
+    } else if let Some(saved) = persp {
+        *cam_tf = saved.transform;
+        *proj = Projection::default();
     }
 }
 
