@@ -143,7 +143,6 @@ fn kind_color(kind: NeuronKind) -> egui::Color32 {
 }
 
 /// Same palette as a bevy Color for 3D rendering.
-#[allow(dead_code)]
 fn kind_color_bevy(kind: NeuronKind) -> Color {
     let c = kind_color(kind);
     Color::srgb(c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0)
@@ -175,6 +174,7 @@ fn main() {
             (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
         )
         .add_systems(Update, draw_lattice)
+        .add_systems(Update, draw_neuron_outlines)
         .add_systems(Update, (ui_top_bar, ui_left_panel).before(handle_edit_click))
         .run();
 }
@@ -661,12 +661,14 @@ fn advance_sim(mut sim: ResMut<Sim>) {
     }
 }
 
-// ── Activation glow ───────────────────────────────────────────────────────────
+// ── Activation fill + neuron outlines ────────────────────────────────────────
 
-/// Drive each neuron cube's emissive by its current activation, so active
-/// neurons glow. Keeps the type base-color; emissive scales with output.
+/// Activation = FILL (not glow). Each neuron's fill cube shows the warm type
+/// color at intensity = its activation; dark when idle. No emissive. The kind
+/// comes from the grid (avoids depending on eval's NodeTypeCode).
 fn color_by_activation(
     sim: Res<Sim>,
+    grid: Res<GridRes>,
     cells: Res<CellEntities>,
     q: Query<&MeshMaterial3d<StandardMaterial>>,
     mut mats: ResMut<Assets<StandardMaterial>>,
@@ -674,18 +676,29 @@ fn color_by_activation(
     for i in 0..sim.topo.node_count {
         let coord = sim.topo.node_coord[i];
         let act = sim.state.output[i].clamp(0.0, 1.0);
-        let Some(&ent) = cells.0.get(&coord) else {
-            continue;
-        };
-        let Ok(math) = q.get(ent) else {
-            continue;
-        };
-        let Some(m) = mats.get_mut(&math.0) else {
-            continue;
-        };
-        let base = m.base_color.to_srgba();
-        let k = act * 3.0;
-        m.emissive = LinearRgba::rgb(base.red * k, base.green * k, base.blue * k);
+        let CellContents::Neuron(kind) = grid.0.get(coord) else { continue };
+        let Some(&ent) = cells.0.get(&coord) else { continue };
+        let Ok(math) = q.get(ent) else { continue };
+        let Some(m) = mats.get_mut(&math.0) else { continue };
+        let base = kind_color_bevy(kind).to_srgba();
+        let floor = 0.12; // dim but visible when idle
+        let k = floor + (1.0 - floor) * act;
+        m.base_color = Color::srgb(base.red * k, base.green * k, base.blue * k);
+        m.emissive = LinearRgba::BLACK; // ensure no glow remains
+    }
+}
+
+/// Wireframe outline around each neuron in its full type color (always on),
+/// so the marker reads even when the fill is dim.
+fn draw_neuron_outlines(grid: Res<GridRes>, mut gizmos: Gizmos) {
+    for (coord, contents) in grid.0.occupied_cells() {
+        if let CellContents::Neuron(kind) = contents {
+            gizmos.cuboid(
+                Transform::from_translation(coord.to_world())
+                    .with_scale(Vec3::splat(0.9)),
+                kind_color_bevy(kind),
+            );
+        }
     }
 }
 
