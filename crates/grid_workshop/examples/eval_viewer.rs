@@ -5,12 +5,16 @@
 //! adds: a Sim resource that steps the eval layer, activation-driven emissive on
 //! neuron cubes, playback keys, and a cost/tick text overlay.
 //!
+//! Primary UI: egui top bar (Play/Pause/Step/Reset, Edit/View toggle, cost) and
+//!             egui left panel (tool buttons, neuron-type buttons).
+//!
 //! Keys:  Space = play/pause   S = single step   R = reset state
 //!        Tab   = toggle edit mode (top-down orthographic camera)
 //!        1-5   = place kind: 1 SensorOn  2 InterExc  3 InterInh  4 Modulator  5 Motor
-//!        P/C/X/K/M = tool: Place / Connect / Delete / Replace / Move
+//!        E/P/C/X/K/M = tool: Select / Place / Connect / Delete / Replace / Move
 //!
 //! Edit-mode left-click:
+//!   Select  — click neuron or wire cell → select it (info only)
 //!   Place   — click empty cell → place neuron of selected kind
 //!   Connect — click neuron A, then neuron B → auto-route edge A→B
 //!   Delete  — click neuron → remove neuron (cascade)
@@ -170,8 +174,7 @@ fn main() {
             Update,
             (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
         )
-        .add_systems(Update, ui_left_panel)
-        .add_systems(Update, ui_top_bar)
+        .add_systems(Update, (ui_top_bar, ui_left_panel).before(handle_edit_click))
         .run();
 }
 
@@ -353,6 +356,12 @@ fn handle_keys(
         edit.tool = Tool::Move;
         edit.move_from = None;
         info!("[M] tool = Move (from cleared)");
+    }
+    if keys.just_pressed(KeyCode::KeyE) {
+        edit.tool = Tool::Select;
+        edit.connect_from = None;
+        edit.move_from = None;
+        info!("[E] tool = Select");
     }
 
     // --- Kind selection ---
