@@ -11,6 +11,16 @@ use crate::routing::path_tree::{PathTree, PruneOutcome};
 use smallvec::SmallVec;
 use std::collections::HashMap;
 
+/// Plastic-aware authored weight range (fixed [0.1,1.0] / plastic [0,1]).
+/// Single source of truth for both `place_edge` and `set_edge_weight`.
+fn weight_range(plastic: bool) -> (f32, f32) {
+    if plastic {
+        (0.0, EDGE_WEIGHT_MAX)
+    } else {
+        (EDGE_WEIGHT_MIN, EDGE_WEIGHT_MAX)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Routes {
     edges: HashMap<EdgeId, Edge>,
@@ -56,11 +66,7 @@ impl Routes {
             .get_mut(&eid)
             .ok_or(SetEdgeParamError::EdgeNotFound(eid))?;
         let plastic = edge.plastic;
-        let (w_lo, w_hi) = if plastic {
-            (0.0, EDGE_WEIGHT_MAX)
-        } else {
-            (EDGE_WEIGHT_MIN, EDGE_WEIGHT_MAX)
-        };
+        let (w_lo, w_hi) = weight_range(plastic);
         if !(weight >= w_lo && weight <= w_hi) {
             return Err(SetEdgeParamError::WeightOutOfRange { weight, plastic });
         }
@@ -131,11 +137,7 @@ impl Routes {
         }
         // weight 范围:plastic-aware。accept-if-in-range 形式 → NaN 自动落入拒绝分支
         // (NaN 的所有比较为 false)。固定 [0.1,1.0] / 可塑 [0,1](宪法:可塑允许从 0 学起)。
-        let (w_lo, w_hi) = if plastic {
-            (0.0, EDGE_WEIGHT_MAX)
-        } else {
-            (EDGE_WEIGHT_MIN, EDGE_WEIGHT_MAX)
-        };
+        let (w_lo, w_hi) = weight_range(plastic);
         if !(weight >= w_lo && weight <= w_hi) {
             return Err(PlaceEdgeError::WeightOutOfRange { weight, plastic });
         }
@@ -948,6 +950,10 @@ mod tests {
         ));
         assert!(matches!(
             r.set_edge_thickness(eid, f32::INFINITY),
+            Err(SetEdgeParamError::InvalidThickness(_))
+        ));
+        assert!(matches!(
+            r.set_edge_thickness(eid, -1.0),
             Err(SetEdgeParamError::InvalidThickness(_))
         ));
         assert_eq!(r.get(eid).unwrap().thickness_d, 2.5);
