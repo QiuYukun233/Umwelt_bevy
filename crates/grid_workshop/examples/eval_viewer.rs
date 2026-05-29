@@ -174,6 +174,7 @@ fn main() {
             Update,
             (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
         )
+        .add_systems(Update, draw_lattice)
         .add_systems(Update, (ui_top_bar, ui_left_panel).before(handle_edit_click))
         .run();
 }
@@ -384,6 +385,15 @@ fn handle_keys(
     if keys.just_pressed(KeyCode::Digit5) {
         edit.place_kind = NeuronKind::Motor;
         info!("[5] kind = Motor");
+    }
+
+    if keys.just_pressed(KeyCode::BracketRight) {
+        edit.layer += 1;
+        info!("[]] layer = {}", edit.layer);
+    }
+    if keys.just_pressed(KeyCode::BracketLeft) {
+        edit.layer -= 1;
+        info!("[[] layer = {}", edit.layer);
     }
 }
 
@@ -679,6 +689,33 @@ fn color_by_activation(
     }
 }
 
+// ── Lattice gizmo ─────────────────────────────────────────────────────────────
+
+/// Draw the cell lattice as empty wireframe boxes over a fixed window, for the
+/// current layer (bright) and its immediate neighbors (dim). Reserved volume.
+fn draw_lattice(mut gizmos: Gizmos, edit: Res<EditState>) {
+    const HALF: i32 = 10; // window radius in cells (x and y)
+    for dl in -1..=1 {
+        let layer = edit.layer + dl;
+        let bright = dl == 0;
+        let color = if bright {
+            Color::srgba(0.55, 0.55, 0.62, 0.9)
+        } else {
+            Color::srgba(0.30, 0.30, 0.35, 0.25)
+        };
+        for x in -HALF..=HALF {
+            for y in -HALF..=HALF {
+                let center = CellCoord::new(layer, x, y).to_world();
+                gizmos.cuboid(
+                    Transform::from_translation(center)
+                        .with_scale(Vec3::new(CELL_PITCH, LAYER_PITCH, CELL_PITCH)),
+                    color,
+                );
+            }
+        }
+    }
+}
+
 // ── egui left panel ───────────────────────────────────────────────────────────
 
 fn ui_left_panel(mut contexts: EguiContexts, mut edit: ResMut<EditState>) {
@@ -713,6 +750,17 @@ fn ui_left_panel(mut contexts: EguiContexts, mut edit: ResMut<EditState>) {
                 edit.place_kind = kind;
             }
         }
+        ui.separator();
+        ui.heading("Layer");
+        ui.horizontal(|ui| {
+            if ui.button("- down").clicked() {
+                edit.layer -= 1;
+            }
+            ui.label(format!("{}", edit.layer));
+            if ui.button("+ up").clicked() {
+                edit.layer += 1;
+            }
+        });
     });
 }
 
