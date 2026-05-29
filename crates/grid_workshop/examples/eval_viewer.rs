@@ -176,7 +176,7 @@ fn main() {
         .add_systems(Update, draw_lattice)
         .add_systems(Update, draw_neuron_outlines)
         .add_systems(Update, draw_struts)
-        .add_systems(Update, (ui_top_bar, ui_left_panel).before(handle_edit_click))
+        .add_systems(Update, (ui_top_bar, ui_left_panel, ui_inspector).before(handle_edit_click))
         .run();
 }
 
@@ -847,6 +847,94 @@ fn ui_top_bar(
             ));
         });
     });
+}
+
+// ── egui right panel: inspector ───────────────────────────────────────────────
+
+fn ui_inspector(
+    mut contexts: EguiContexts,
+    mut edit: ResMut<EditState>,
+    grid: Res<GridRes>,
+    mut routes: ResMut<RoutesRes>,
+    mut sim: ResMut<Sim>,
+    mut cost: ResMut<CostReadout>,
+) {
+    egui::SidePanel::right("inspector").show(contexts.ctx_mut(), |ui| {
+        ui.heading("Inspector");
+        match edit.selected {
+            None => {
+                ui.label("(Select tool: click a neuron or a wire)");
+            }
+            Some(Selection::Neuron(coord)) => {
+                match grid.0.get(coord) {
+                    CellContents::Neuron(k) => {
+                        ui.label(format!("Neuron {:?}", k));
+                        ui.label(format!("coord: layer {} x {} y {}", coord.layer, coord.x, coord.y));
+                        ui.separator();
+                        ui.label("read-only params (engine defaults):");
+                        let (tau, g_rebound) = default_display_params(k);
+                        ui.label(format!("tau = {tau}"));
+                        ui.label(format!("g_rebound = {g_rebound}"));
+                        ui.label("(neuron-param authoring deferred to Tier-3)");
+                    }
+                    _ => {
+                        ui.label("neuron no longer exists");
+                        edit.selected = None;
+                    }
+                }
+            }
+            Some(Selection::Edge(eid)) => {
+                // Extract everything displayed BEFORE any mutable set_* call so the
+                // immutable borrow of routes.0 ends (borrow-check requirement).
+                let info = routes
+                    .0
+                    .get(eid)
+                    .map(|e| (e.plastic, e.thickness_d, e.weight, e.mod_source));
+                match info {
+                    None => {
+                        ui.label("edge no longer exists");
+                        edit.selected = None;
+                    }
+                    Some((plastic, mut d, mut w, mod_source)) => {
+                        ui.label(format!("Edge {:?}", eid));
+                        let (w_lo, w_hi) = if plastic { (0.0, 1.0) } else { (0.1, 1.0) };
+                        let mut changed = false;
+                        if ui.add(egui::Slider::new(&mut d, 0.1..=5.0).text("d (um)")).changed() {
+                            let _ = routes.0.set_edge_thickness(eid, d);
+                            changed = true;
+                        }
+                        if ui.add(egui::Slider::new(&mut w, w_lo..=w_hi).text("weight")).changed() {
+                            let _ = routes.0.set_edge_weight(eid, w);
+                            changed = true;
+                        }
+                        ui.separator();
+                        ui.label(format!("plastic: {plastic}  (read-only)"));
+                        ui.label(format!(
+                            "mod_source: {:?}  (read-only)",
+                            mod_source.map(|m| m.coord())
+                        ));
+                        if changed {
+                            sim.recompile(&grid.0, &routes.0);
+                            refresh_cost(&grid.0, &routes.0, &mut cost);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Display-only: the per-kind defaults `compile()` assigns (constants/eval.rs).
+fn default_display_params(kind: NeuronKind) -> (f32, f32) {
+    use grid_workshop::constants::eval as e;
+    let tau = match kind {
+        NeuronKind::SensorOn => e::DEFAULT_TAU_SENSOR,
+        NeuronKind::InterExc => e::DEFAULT_TAU_INTER_EXC,
+        NeuronKind::InterInh => e::DEFAULT_TAU_INTER_INH,
+        NeuronKind::Modulator => e::DEFAULT_TAU_MOD,
+        NeuronKind::Motor => e::DEFAULT_TAU_MOTOR,
+    };
+    (tau, e::DEFAULT_G_REBOUND)
 }
 
 // ── Camera + light ────────────────────────────────────────────────────────────
