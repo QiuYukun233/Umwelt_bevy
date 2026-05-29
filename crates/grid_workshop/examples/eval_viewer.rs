@@ -2,8 +2,8 @@
 //! Purpose: see the circuit AND watch its dynamics tick-by-tick (an oscillator
 //! oscillating, a chain ramping), with simple playback + a three-axis cost readout.
 //! Reuses GridRenderPlugin (neuron cubes) + RoutesRenderPlugin (edge gizmos);
-//! adds: a Sim resource that steps the eval layer, activation-driven emissive on
-//! neuron cubes, playback keys, and a cost/tick text overlay.
+//! adds: a Sim resource that steps the eval layer, activation-driven FILL color
+//! on neuron cubes (not glow), and the egui UI below.
 //!
 //! Primary UI: egui top bar (Play/Pause/Step/Reset, Edit/View toggle, cost) and
 //!             egui left panel (tool buttons, neuron-type buttons).
