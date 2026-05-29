@@ -19,6 +19,7 @@
 //!             (limited: only neurons whose edges are all single-leaf & non-plastic)
 
 use bevy::prelude::*;
+use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::{
@@ -84,6 +85,15 @@ impl Default for EditState {
     }
 }
 
+// ── Cost readout resource ─────────────────────────────────────────────────────
+
+#[derive(Resource, Default)]
+struct CostReadout {
+    volume_um3: f32,
+    membrane_um2: f32,
+    static_pj_s: f32,
+}
+
 /// Limited-move guard: a neuron is movable only when every incident edge is a
 /// simple single-leaf, non-plastic edge, and it is not a modulator bound by any
 /// plastic edge. Returns `Some(reason)` if NOT movable. (Fan-out trees, plastic
@@ -123,13 +133,16 @@ struct PerspectiveView {
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
+        .add_plugins(EguiPlugin)
         .add_plugins((GridPlugin, GridRenderPlugin, RoutesPlugin, RoutesRenderPlugin))
         .init_resource::<EditState>()
+        .init_resource::<CostReadout>()
         .add_systems(Startup, (build_scene, spawn_camera_and_light))
         .add_systems(
             Update,
             (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
         )
+        .add_systems(Update, ui_top_bar)
         .run();
 }
 
@@ -216,6 +229,18 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
         state,
         playing: false,
     });
+    commands.insert_resource(CostReadout {
+        volume_um3: cost.total_volume_um3,
+        membrane_um2: cost.total_membrane_um2,
+        static_pj_s: cost.total_static_pj_s,
+    });
+}
+
+fn refresh_cost(grid: &grid_workshop::Grid, routes: &grid_workshop::Routes, cost: &mut CostReadout) {
+    let c = routes.organ_static(grid);
+    cost.volume_um3 = c.total_volume_um3;
+    cost.membrane_um2 = c.total_membrane_um2;
+    cost.static_pj_s = c.total_static_pj_s;
 }
 
 // ── Key handling ──────────────────────────────────────────────────────────────
@@ -326,6 +351,7 @@ fn handle_keys(
 
 // ── Edit click handling ───────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 fn handle_edit_click(
     mouse: Res<ButtonInput<MouseButton>>,
     windows: Query<&Window>,
@@ -334,6 +360,7 @@ fn handle_edit_click(
     mut routes: ResMut<RoutesRes>,
     mut sim: ResMut<Sim>,
     mut edit: ResMut<EditState>,
+    mut cost: ResMut<CostReadout>,
 ) {
     if !edit.edit_mode {
         return;
@@ -388,6 +415,7 @@ fn handle_edit_click(
                     Ok(_) => {
                         info!("[Place] placed {:?} @ {:?}", edit.place_kind, cell);
                         sim.recompile(&grid.0, &routes.0);
+                        refresh_cost(&grid.0, &routes.0, &mut cost);
                     }
                     Err(e) => {
                         warn!("[Place] error @ {:?}: {:?}", cell, e);
@@ -429,6 +457,7 @@ fn handle_edit_click(
                                 Ok(_) => {
                                     info!("[Connect] edge {:?} → {:?} placed", from, cell);
                                     sim.recompile(&grid.0, &routes.0);
+                                    refresh_cost(&grid.0, &routes.0, &mut cost);
                                 }
                                 Err(e) => {
                                     warn!("[Connect] place_edge error: {:?}", e);
@@ -453,6 +482,7 @@ fn handle_edit_click(
                 Ok(impact) => {
                     info!("[Delete] removed neuron @ {:?}, impact: {:?}", cell, impact);
                     sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
                 }
                 Err(e) => {
                     warn!("[Delete] error @ {:?}: {:?}", cell, e);
@@ -476,6 +506,7 @@ fn handle_edit_click(
                         contents, edit.place_kind, cell, impact
                     );
                     sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
                 }
                 Err(e) => {
                     warn!("[Replace] error @ {:?}: {:?}", cell, e);
@@ -556,6 +587,7 @@ fn handle_edit_click(
                 );
                 edit.move_from = None;
                 sim.recompile(&grid.0, &routes.0);
+                refresh_cost(&grid.0, &routes.0, &mut cost);
             }
         },
     }
@@ -595,6 +627,45 @@ fn color_by_activation(
         let k = act * 3.0;
         m.emissive = LinearRgba::rgb(base.red * k, base.green * k, base.blue * k);
     }
+}
+
+// ── egui top bar ──────────────────────────────────────────────────────────────
+
+fn ui_top_bar(
+    mut contexts: EguiContexts,
+    mut sim: ResMut<Sim>,
+    mut edit: ResMut<EditState>,
+    cost: Res<CostReadout>,
+) {
+    egui::TopBottomPanel::top("top_bar").show(contexts.ctx_mut(), |ui| {
+        ui.horizontal(|ui| {
+            if ui.button(if sim.playing { "Pause" } else { "Play" }).clicked() {
+                sim.playing = !sim.playing;
+            }
+            if ui.button("Step").clicked() {
+                sim.step();
+            }
+            if ui.button("Reset").clicked() {
+                sim.reset();
+            }
+            ui.separator();
+            ui.label(format!("tick {}", sim.state.tick));
+            ui.separator();
+            let mut em = edit.edit_mode;
+            if ui.selectable_label(em, "Edit").clicked() {
+                em = true;
+            }
+            if ui.selectable_label(!em, "View").clicked() {
+                em = false;
+            }
+            edit.edit_mode = em;
+            ui.separator();
+            ui.label(format!(
+                "cost  vol {:.0} um3   memb {:.0} um2   static {:.0} pJ/s",
+                cost.volume_um3, cost.membrane_um2, cost.static_pj_s
+            ));
+        });
+    });
 }
 
 // ── Camera + light ────────────────────────────────────────────────────────────

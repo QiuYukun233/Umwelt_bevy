@@ -13,4 +13,5 @@ serde_json = "1"
 
 [dev-dependencies]
 approx = "0.5"
+bevy_egui = "0.31"
 proptest = { workspace = true }
