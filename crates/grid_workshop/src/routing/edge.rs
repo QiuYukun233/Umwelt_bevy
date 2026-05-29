@@ -42,6 +42,18 @@ pub enum PlaceEdgeError {
     WeightOutOfRange { weight: f32, plastic: bool },
 }
 
+/// Error for in-place edits of an existing edge's authored scalar params
+/// (UI inspector setters). Mirrors the relevant `PlaceEdgeError` checks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetEdgeParamError {
+    /// No edge with this id (e.g. selection went stale).
+    EdgeNotFound(EdgeId),
+    /// thickness 非正 / 非有限
+    InvalidThickness(f32),
+    /// weight 超出 plastic-aware 区间;NaN/inf 也走这里
+    WeightOutOfRange { weight: f32, plastic: bool },
+}
+
 /// Spec §3.2.2 — 给 undo / UI 报告用。
 #[derive(Debug, Clone, PartialEq)]
 pub struct NeuronRemovalImpact {

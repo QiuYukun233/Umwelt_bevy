@@ -4,6 +4,7 @@ use crate::core::grid::Grid;
 use crate::core::kind::{CellContents, NeuronKind};
 use crate::routing::edge::{
     DemoteRecord, Edge, KindReplaceImpact, NeuronRemovalImpact, PlaceEdgeError, PrunedBranch,
+    SetEdgeParamError,
 };
 use crate::routing::ids::{EdgeId, PathEndpoint};
 use crate::routing::path_tree::{PathTree, PruneOutcome};
@@ -43,6 +44,42 @@ impl Routes {
             .get(&c)
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// UI inspector: edit an edge's synaptic weight in place. Plastic-aware
+    /// range, mirroring `place_edge` (fixed [0.1,1.0] / plastic [0,1]; NaN/inf
+    /// rejected via accept-if-in-range). weight is not indexed — touches only
+    /// the edge record; no grid, no reindex.
+    pub fn set_edge_weight(&mut self, eid: EdgeId, weight: f32) -> Result<(), SetEdgeParamError> {
+        let edge = self
+            .edges
+            .get_mut(&eid)
+            .ok_or(SetEdgeParamError::EdgeNotFound(eid))?;
+        let plastic = edge.plastic;
+        let (w_lo, w_hi) = if plastic {
+            (0.0, EDGE_WEIGHT_MAX)
+        } else {
+            (EDGE_WEIGHT_MIN, EDGE_WEIGHT_MAX)
+        };
+        if !(weight >= w_lo && weight <= w_hi) {
+            return Err(SetEdgeParamError::WeightOutOfRange { weight, plastic });
+        }
+        edge.weight = weight;
+        Ok(())
+    }
+
+    /// UI inspector: edit an edge's thickness `d` in place. Mirrors
+    /// `place_edge`'s positivity/finiteness check. thickness is not indexed.
+    pub fn set_edge_thickness(&mut self, eid: EdgeId, d: f32) -> Result<(), SetEdgeParamError> {
+        let edge = self
+            .edges
+            .get_mut(&eid)
+            .ok_or(SetEdgeParamError::EdgeNotFound(eid))?;
+        if !d.is_finite() || d <= 0.0 {
+            return Err(SetEdgeParamError::InvalidThickness(d));
+        }
+        edge.thickness_d = d;
+        Ok(())
     }
 
     /// Spec §3.1。grid 仅读不写;Routes 与 Grid 共享 cell 命名空间但持久化分离。
@@ -864,5 +901,55 @@ mod tests {
         let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
         let err = r.place_edge(&grid, tree, 1.0, f32::NAN, false, None).unwrap_err();
         assert!(matches!(err, PlaceEdgeError::WeightOutOfRange { .. }));
+    }
+
+    #[test]
+    fn set_edge_weight_in_range_mutates() {
+        use crate::routing::edge::SetEdgeParamError;
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::InterExc),
+        ]);
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let mut r = Routes::new();
+        let eid = r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap();
+        assert_eq!(r.set_edge_weight(eid, 0.4), Ok(()));
+        assert_eq!(r.get(eid).unwrap().weight, 0.4);
+        assert!(matches!(
+            r.set_edge_weight(eid, 0.05),
+            Err(SetEdgeParamError::WeightOutOfRange { plastic: false, .. })
+        ));
+        assert_eq!(r.get(eid).unwrap().weight, 0.4);
+        assert!(matches!(
+            r.set_edge_weight(eid, f32::NAN),
+            Err(SetEdgeParamError::WeightOutOfRange { .. })
+        ));
+        assert!(matches!(
+            r.set_edge_weight(EdgeId(999), 0.5),
+            Err(SetEdgeParamError::EdgeNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn set_edge_thickness_validates() {
+        use crate::routing::edge::SetEdgeParamError;
+        let grid = neuron_grid_with(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::InterExc),
+        ]);
+        let tree = PathTree::from_path(vec![c(0, 0, 0), c(0, 1, 0), c(0, 2, 0)]).unwrap();
+        let mut r = Routes::new();
+        let eid = r.place_edge(&grid, tree, 1.0, 1.0, false, None).unwrap();
+        assert_eq!(r.set_edge_thickness(eid, 2.5), Ok(()));
+        assert_eq!(r.get(eid).unwrap().thickness_d, 2.5);
+        assert!(matches!(
+            r.set_edge_thickness(eid, 0.0),
+            Err(SetEdgeParamError::InvalidThickness(_))
+        ));
+        assert!(matches!(
+            r.set_edge_thickness(eid, f32::INFINITY),
+            Err(SetEdgeParamError::InvalidThickness(_))
+        ));
+        assert_eq!(r.get(eid).unwrap().thickness_d, 2.5);
     }
 }
