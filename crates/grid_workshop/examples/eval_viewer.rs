@@ -24,8 +24,9 @@
 
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
+use bevy::render::camera::ScalingMode;
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
-use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
+use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin, PanOrbitCameraSystemSet};
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::{
@@ -351,6 +352,12 @@ fn main() {
         .init_resource::<CostReadout>()
         .init_resource::<History>()
         .init_resource::<PendingFit>()
+        // PanOrbitCamera writes the camera transform/projection in PostUpdate
+        // *unconditionally* (its `enabled` flag only gates input). Gate the whole
+        // set to view mode so it is fully inert in edit mode — there our own
+        // top-down ortho fit + pan/zoom own the camera. Each mode owns its camera;
+        // no cross-mode save/restore (apply_fit re-frames on every mode change).
+        .configure_sets(PostUpdate, PanOrbitCameraSystemSet.run_if(in_view_mode))
         .add_systems(Startup, (build_scene, spawn_camera_and_light))
         // Camera: detect mode change → frame content → apply edit-mode pan/zoom.
         .add_systems(Update, (sync_edit_camera, apply_fit, edit_pan_zoom).chain())
@@ -571,6 +578,11 @@ fn handle_keys(
     }
 }
 
+/// Run condition: PanOrbitCamera's system set runs only in view mode (see main).
+fn in_view_mode(edit: Res<EditState>) -> bool {
+    !edit.edit_mode
+}
+
 /// On an edit/view mode change: toggle the orbit controller, set the projection
 /// type, and request a fit (`apply_fit` does the geometry). Both Tab and the egui
 /// Edit/View buttons drive `edit.edit_mode`, so both land here. The Local also makes
@@ -592,8 +604,13 @@ fn sync_edit_camera(
         // Hand-controlled top-down ortho (edit_pan_zoom). Disable the orbit so Left
         // stays free for picking. apply_fit sets the exact transform + scale.
         pan.enabled = false;
+        // FixedVertical = "show N world units tall", resolution-independent (unlike
+        // WindowSize, where scale is world-units-per-pixel). apply_fit overrides the
+        // exact height the same frame; this is just a sane placeholder.
         *proj = Projection::Orthographic(OrthographicProjection {
-            scale: 12.0,
+            scaling_mode: ScalingMode::FixedVertical {
+                viewport_height: 30.0,
+            },
             ..OrthographicProjection::default_3d()
         });
     } else {
@@ -647,10 +664,12 @@ fn apply_fit(
         let span = (max - min).max(Vec3::splat(2.0));
         *tf = Transform::from_xyz(center.x, plane_y + 100.0, center.z)
             .looking_at(Vec3::new(center.x, plane_y, center.z), Vec3::Z);
+        // World units shown vertically = content span + margin (FixedVertical is in
+        // world units, so this fits the layer regardless of window resolution).
         *proj = Projection::Orthographic(OrthographicProjection {
-            // scale ≈ world units shown; +margin, min floor. (Matches the old
-            // hand-picked 15 for the default scene.)
-            scale: (span.x.max(span.z) + 6.0).max(8.0),
+            scaling_mode: ScalingMode::FixedVertical {
+                viewport_height: (span.x.max(span.z) + 4.0).max(6.0),
+            },
             ..OrthographicProjection::default_3d()
         });
     } else {
@@ -662,6 +681,10 @@ fn apply_fit(
         pan.target_focus = center;
         pan.radius = Some(radius);
         pan.target_radius = radius;
+        // We set current == target, so panorbit's "did anything change?" guard would
+        // otherwise skip rewriting the transform — leaving the stale edit-camera
+        // transform on screen until the user drags. force_update makes it rewrite now.
+        pan.force_update = true;
     }
 }
 
@@ -673,6 +696,7 @@ fn edit_pan_zoom(
     mouse: Res<ButtonInput<MouseButton>>,
     mut motion: EventReader<MouseMotion>,
     mut wheel: EventReader<MouseWheel>,
+    windows: Query<&Window>,
     mut cam_q: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
     mut contexts: EguiContexts,
 ) {
@@ -681,32 +705,36 @@ fn edit_pan_zoom(
         wheel.clear();
         return;
     }
-    let Ok((mut tf, mut proj)) = cam_q.get_single_mut() else {
+    // Drain inputs up front so they never accumulate across the early returns below.
+    let scroll = wheel.read().fold(0.0, |a, w| a + w.y);
+    let pan_delta = if mouse.pressed(MouseButton::Right) {
+        motion.read().fold(Vec2::ZERO, |a, m| a + m.delta)
+    } else {
         motion.clear();
-        wheel.clear();
+        Vec2::ZERO
+    };
+
+    let Ok((mut tf, mut proj)) = cam_q.get_single_mut() else {
         return;
     };
-    let scale = if let Projection::Orthographic(o) = &*proj {
-        o.scale
-    } else {
-        1.0
+    let Projection::Orthographic(o) = &mut *proj else {
+        return;
     };
-    // Right-drag pan (grab feel: content follows the cursor). k scales with zoom so
-    // the feel is constant; sign chosen for grab — flip if it feels inverted.
-    if mouse.pressed(MouseButton::Right) {
-        let delta = motion.read().fold(Vec2::ZERO, |a, m| a + m.delta);
-        let k = scale / 700.0;
-        tf.translation.x -= delta.x * k;
-        tf.translation.z += delta.y * k;
-    } else {
-        motion.clear();
+    let ScalingMode::FixedVertical { viewport_height } = &mut o.scaling_mode else {
+        return;
+    };
+    // Zoom: scale the visible world height (bigger = zoomed out).
+    if scroll != 0.0 {
+        *viewport_height = (*viewport_height * (1.0 - scroll * 0.1)).clamp(2.0, 500.0);
     }
-    // Scroll zoom.
-    let scroll = wheel.read().fold(0.0, |a, w| a + w.y);
-    if scroll != 0.0
-        && let Projection::Orthographic(o) = &mut *proj {
-            o.scale = (o.scale * (1.0 - scroll * 0.1)).clamp(1.0, 300.0);
-        }
+    // Pan (right-drag, grab feel): world units per pixel = visible world height /
+    // window pixel height, so content tracks the cursor 1:1. Flip a sign if inverted.
+    if pan_delta != Vec2::ZERO {
+        let window_h = windows.iter().next().map(|w| w.height()).unwrap_or(720.0);
+        let k = *viewport_height / window_h.max(1.0);
+        tf.translation.x -= pan_delta.x * k;
+        tf.translation.z += pan_delta.y * k;
+    }
 }
 
 // ── Edit click handling ───────────────────────────────────────────────────────
