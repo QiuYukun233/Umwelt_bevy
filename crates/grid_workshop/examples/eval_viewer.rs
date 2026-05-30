@@ -1,35 +1,38 @@
 //! Rough dev viewer — NOT product UI. Gray-box, unpolished, on purpose.
-//! Purpose: see the circuit AND watch its dynamics tick-by-tick (an oscillator
-//! oscillating, a chain ramping), with simple playback + a three-axis cost readout.
-//! Reuses GridRenderPlugin (neuron cubes); wires are drawn ON THE LATTICE STRUTS
-//! by `draw_struts` (min-corner polylines, NOT center-to-center). RoutesRenderPlugin
-//! is NOT used. Also: activation-driven FILL color on neuron cubes (not glow), egui UI.
+//! Purpose: hand-build a circuit (toward a whole ant) and watch its dynamics tick
+//! by tick, with playback + a three-axis cost readout. Front-face over the existing
+//! engine; the engine is untouched (only the v2 edge setters).
 //!
-//! Primary UI: egui top bar (Play/Pause/Step/Reset, Edit/View toggle, cost) and
-//!             egui left panel (tool buttons, neuron-type buttons).
+//! Camera:  View = bevy_panorbit_camera (orbit / zoom / pan, perspective).
+//!          Edit = top-down orthographic with right-drag pan + scroll zoom.
+//!          Fit  = frame occupied cells (or origin when empty) — this doubles as
+//!                 the fix for the edit empty-screen case.
+//! Lattice: bounded to the circuit (grows with it), NOT an infinite grid. View =
+//!          transparent wireframe cells; Edit = clean 2D current-layer grid.
+//! Wires drawn ON THE LATTICE STRUTS (min-corner polylines, NOT center-to-center).
+//! Activation = FILL on neuron cubes (not glow).
+//! Save/load + undo/redo: a rough serde JSON dump (NOT the versioned format) and a
+//! snapshot history — BOTH via one example-owned DTO replayed through EdgeOps, so
+//! no engine type needs serde/Clone derives ("后端别动").
 //!
-//! Keys:  Space = play/pause   S = single step   R = reset state
-//!        Tab   = toggle edit mode (top-down orthographic camera)
-//!        1-5   = place kind: 1 SensorOn  2 InterExc  3 InterInh  4 Modulator  5 Motor
-//!        E/P/C/X/K/M = tool: Select / Place / Connect / Delete / Replace / Move
+//! Keys:  Space play/pause · S step · R reset · Tab edit toggle · F fit
+//!        1-5 kind · E/P/C/X/K/M tool (Select/Place/Connect/Delete/Replace/Move)
+//!        [ ] layer down / up
 //!
-//! Edit-mode left-click:
-//!   Select  — click neuron or wire cell → select it (info only)
-//!   Place   — click empty cell → place neuron of selected kind
-//!   Connect — click neuron A, then neuron B → auto-route edge A→B
-//!   Delete  — click neuron → remove neuron (cascade)
-//!   Replace — click neuron → replace its kind with selected kind
-//!   Move    — click neuron, then click empty cell → move + re-route its edges
-//!             (limited: only neurons whose edges are all single-leaf & non-plastic)
+//! Edit-mode left-click (tools, see §5.2 spec): Select / Place / Connect / Delete /
+//!   Replace / Move. View-mode mouse: left-drag orbit, right-drag pan, scroll zoom.
 
+use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
+use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::{
-    route_same_layer, CellContents, CellCoord, EdgeId, EdgeOps, GridPlugin, GridRes, NeuronKind,
-    PathTree, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
+    route_same_layer, CellContents, CellCoord, EdgeId, EdgeOps, Grid, GridPlugin, GridRes,
+    NeuronKind, PathEndpoint, PathTree, Routes, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
 };
+use serde::{Deserialize, Serialize};
 
 // ── Sim resource ──────────────────────────────────────────────────────────────
 
@@ -148,15 +151,192 @@ fn kind_color_bevy(kind: NeuronKind) -> Color {
     Color::srgb(c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0)
 }
 
-// ── Camera marker + saved view ────────────────────────────────────────────────
+// ── Camera marker ─────────────────────────────────────────────────────────────
 
 #[derive(Component)]
 struct MainCamera;
 
-/// Saved perspective transform so we can restore it when leaving edit mode.
-#[derive(Resource)]
-struct PerspectiveView {
-    transform: Transform,
+/// One-shot request to frame the camera on the current content (set by the Fit
+/// button, the `F` key, on load, and on every edit/view mode change). Consumed by
+/// `apply_fit`. This framing is also the fix for the edit empty-screen case.
+#[derive(Resource, Default)]
+struct PendingFit(bool);
+
+// ── Save / undo DTO (example-owned; engine types get no serde derive) ──────────
+
+/// A rough, unversioned snapshot of the whole circuit as primitives. Used for BOTH
+/// the serde save file AND the undo/redo stacks. Restored by replaying through
+/// `EdgeOps`, so the renderer (an occupancy reconciler) and `Sim` resync for free
+/// and the load is validated by the same `place_*` path the tools use.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+struct SavedCircuit {
+    neurons: Vec<SavedNeuron>,
+    edges: Vec<SavedEdge>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct SavedNeuron {
+    layer: i32,
+    x: i32,
+    y: i32,
+    kind: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct SavedEdge {
+    /// Cell path as [layer, x, y] per cell.
+    path: Vec<[i32; 3]>,
+    d: f32,
+    weight: f32,
+    plastic: bool,
+    mod_source: Option<[i32; 3]>,
+}
+
+/// Snapshot history. Cheap (circuits are tens of cells); a full DTO per edit.
+#[derive(Resource, Default)]
+struct History {
+    undo: Vec<SavedCircuit>,
+    redo: Vec<SavedCircuit>,
+}
+
+impl History {
+    /// Record the pre-edit state. Call right before a mutation that should be
+    /// undoable; clears the redo stack (new branch).
+    fn record(&mut self, grid: &Grid, routes: &Routes) {
+        self.undo.push(capture(grid, routes));
+        self.redo.clear();
+        if self.undo.len() > 100 {
+            self.undo.remove(0); // bound memory; rough
+        }
+    }
+}
+
+const SAVE_PATH: &str = "eval_viewer_save.json";
+
+fn kind_to_str(k: NeuronKind) -> &'static str {
+    match k {
+        NeuronKind::SensorOn => "sensor_on",
+        NeuronKind::InterExc => "inter_exc",
+        NeuronKind::InterInh => "inter_inh",
+        NeuronKind::Modulator => "modulator",
+        NeuronKind::Motor => "motor",
+    }
+}
+
+fn str_to_kind(s: &str) -> Option<NeuronKind> {
+    Some(match s {
+        "sensor_on" => NeuronKind::SensorOn,
+        "inter_exc" => NeuronKind::InterExc,
+        "inter_inh" => NeuronKind::InterInh,
+        "modulator" => NeuronKind::Modulator,
+        "motor" => NeuronKind::Motor,
+        _ => return None,
+    })
+}
+
+/// Snapshot the grid + routes into the primitive DTO.
+fn capture(grid: &Grid, routes: &Routes) -> SavedCircuit {
+    let neurons = grid
+        .occupied_cells()
+        .filter_map(|(c, ct)| match ct {
+            CellContents::Neuron(k) => Some(SavedNeuron {
+                layer: c.layer,
+                x: c.x,
+                y: c.y,
+                kind: kind_to_str(k).into(),
+            }),
+            _ => None,
+        })
+        .collect();
+    let edges = routes
+        .edges()
+        .map(|(_id, e)| SavedEdge {
+            path: e.tree.cells().iter().map(|c| [c.layer, c.x, c.y]).collect(),
+            d: e.thickness_d,
+            weight: e.weight,
+            plastic: e.plastic,
+            mod_source: e.mod_source.map(|m| {
+                let c = m.coord();
+                [c.layer, c.x, c.y]
+            }),
+        })
+        .collect();
+    SavedCircuit { neurons, edges }
+}
+
+/// Replace the live grid + routes with `saved`, replaying through `EdgeOps`. Removes
+/// all current neurons (cascades their edges), then re-places all neurons, then all
+/// edges. Order (neurons before edges) is required; HashMap order is harmless since
+/// a valid layout has non-contending cells.
+fn restore(saved: &SavedCircuit, grid: &mut Grid, routes: &mut Routes) {
+    let existing: Vec<CellCoord> = grid
+        .occupied_cells()
+        .filter_map(|(c, ct)| matches!(ct, CellContents::Neuron(_)).then_some(c))
+        .collect();
+    {
+        let mut ops = EdgeOps::new(grid, routes);
+        for c in existing {
+            let _ = ops.remove_neuron(c);
+        }
+    }
+    {
+        let mut ops = EdgeOps::new(grid, routes);
+        for n in &saved.neurons {
+            match str_to_kind(&n.kind) {
+                Some(kind) => {
+                    if let Err(e) = ops.place_neuron(CellCoord::new(n.layer, n.x, n.y), kind) {
+                        warn!("[restore] place_neuron {:?} failed: {:?}", n, e);
+                    }
+                }
+                None => warn!("[restore] unknown kind {:?}", n.kind),
+            }
+        }
+    }
+    {
+        let mut ops = EdgeOps::new(grid, routes);
+        for e in &saved.edges {
+            let cells: Vec<CellCoord> =
+                e.path.iter().map(|p| CellCoord::new(p[0], p[1], p[2])).collect();
+            match PathTree::from_path(cells) {
+                Ok(tree) => {
+                    let ms = e
+                        .mod_source
+                        .map(|m| PathEndpoint(CellCoord::new(m[0], m[1], m[2])));
+                    if let Err(err) = ops.place_edge(tree, e.d, e.weight, e.plastic, ms) {
+                        warn!("[restore] place_edge failed: {:?}", err);
+                    }
+                }
+                Err(err) => warn!("[restore] bad path {:?}: {:?}", e.path, err),
+            }
+        }
+    }
+}
+
+fn save_to_file(grid: &Grid, routes: &Routes) {
+    let sc = capture(grid, routes);
+    match serde_json::to_string_pretty(&sc) {
+        Ok(s) => match std::fs::write(SAVE_PATH, s) {
+            Ok(_) => info!("[save] wrote {SAVE_PATH} ({} neurons)", sc.neurons.len()),
+            Err(e) => warn!("[save] write {SAVE_PATH}: {e}"),
+        },
+        Err(e) => warn!("[save] serialize: {e}"),
+    }
+}
+
+fn load_from_file() -> Option<SavedCircuit> {
+    match std::fs::read_to_string(SAVE_PATH) {
+        Ok(s) => match serde_json::from_str(&s) {
+            Ok(sc) => Some(sc),
+            Err(e) => {
+                warn!("[load] parse {SAVE_PATH}: {e}");
+                None
+            }
+        },
+        Err(e) => {
+            warn!("[load] read {SAVE_PATH}: {e}");
+            None
+        }
+    }
 }
 
 // ── App ───────────────────────────────────────────────────────────────────────
@@ -165,19 +345,28 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
         .add_plugins(EguiPlugin)
+        .add_plugins(PanOrbitCameraPlugin)
         .add_plugins((GridPlugin, GridRenderPlugin, RoutesPlugin))
         .init_resource::<EditState>()
         .init_resource::<CostReadout>()
+        .init_resource::<History>()
+        .init_resource::<PendingFit>()
         .add_systems(Startup, (build_scene, spawn_camera_and_light))
-        .add_systems(Update, sync_edit_camera)
+        // Camera: detect mode change → frame content → apply edit-mode pan/zoom.
+        .add_systems(Update, (sync_edit_camera, apply_fit, edit_pan_zoom).chain())
         .add_systems(
             Update,
             (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
         )
-        .add_systems(Update, draw_lattice)
-        .add_systems(Update, draw_neuron_outlines)
-        .add_systems(Update, draw_struts)
-        .add_systems(Update, (ui_top_bar, ui_left_panel, ui_inspector).before(handle_edit_click))
+        .add_systems(Update, (draw_lattice, draw_neuron_outlines, draw_struts))
+        // egui panels run before the world pick AND before edit_pan_zoom, so the
+        // pointer-over-panel gate (`wants_pointer_input`) reads fresh state.
+        .add_systems(
+            Update,
+            (ui_top_bar, ui_file_bar, ui_left_panel, ui_inspector)
+                .before(handle_edit_click)
+                .before(edit_pan_zoom),
+        )
         .run();
 }
 
@@ -254,8 +443,10 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
     let state = EvalState::new(&topo);
     let cost = routes.0.organ_static(&grid.0);
     info!(
-        "eval_viewer ready. Keys: Space play/pause | S step | R reset | Tab edit-mode.\n\
-         Edit: P place | C connect | X delete | K replace | M move | 1-5 neuron kind.\n\
+        "eval_viewer ready. Keys: Space play/pause | S step | R reset | Tab edit | F fit.\n\
+         Edit tools: E/P/C/X/K/M (Select/Place/Connect/Delete/Replace/Move) | 1-5 kind | [ ] layer.\n\
+         View mouse: left-drag orbit, right-drag pan, scroll zoom. Edit mouse: right-drag pan, scroll zoom.\n\
+         egui bar: Save/Load (rough json) · Undo/Redo · Fit.\n\
          COST volume={:.0} um3  membrane={:.0} um2  static={:.0} pJ/s",
         cost.total_volume_um3, cost.total_membrane_um2, cost.total_static_pj_s
     );
@@ -284,6 +475,7 @@ fn handle_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut sim: ResMut<Sim>,
     mut edit: ResMut<EditState>,
+    mut pending_fit: ResMut<PendingFit>,
 ) {
     // --- Tab: toggle edit mode; camera swap is handled by sync_edit_camera ---
     if keys.just_pressed(KeyCode::Tab) {
@@ -363,48 +555,158 @@ fn handle_keys(
 
     if keys.just_pressed(KeyCode::BracketRight) {
         edit.layer += 1;
+        pending_fit.0 = true; // new layer plane → reframe
         info!("[]] layer = {}", edit.layer);
     }
     if keys.just_pressed(KeyCode::BracketLeft) {
         edit.layer -= 1;
+        pending_fit.0 = true;
         info!("[[] layer = {}", edit.layer);
+    }
+
+    // --- Fit: frame the camera on the content ---
+    if keys.just_pressed(KeyCode::KeyF) {
+        pending_fit.0 = true;
+        info!("[F] fit");
     }
 }
 
-/// Swap the camera to top-down orthographic in edit mode and back to the saved
-/// perspective in view mode. Driven by changes to `edit.edit_mode`, so BOTH the
-/// Tab key and the egui Edit/View buttons trigger it. Uses a Local to detect the
-/// transition (a one-frame lag is fine).
+/// On an edit/view mode change: toggle the orbit controller, set the projection
+/// type, and request a fit (`apply_fit` does the geometry). Both Tab and the egui
+/// Edit/View buttons drive `edit.edit_mode`, so both land here. The Local also makes
+/// this run once on the first frame (`last == None`) to initialise the view.
 fn sync_edit_camera(
     edit: Res<EditState>,
     mut last: Local<Option<bool>>,
-    mut cam_q: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
-    persp: Option<Res<PerspectiveView>>,
-    mut commands: Commands,
+    mut cam_q: Query<(&mut Projection, &mut PanOrbitCamera), With<MainCamera>>,
+    mut pending_fit: ResMut<PendingFit>,
 ) {
     if *last == Some(edit.edit_mode) {
         return;
     }
     *last = Some(edit.edit_mode);
-    let Ok((mut cam_tf, mut proj)) = cam_q.get_single_mut() else {
+    let Ok((mut proj, mut pan)) = cam_q.get_single_mut() else {
         return;
     };
     if edit.edit_mode {
-        // Save the perspective transform once, the first time we enter edit mode.
-        if persp.is_none() {
-            commands.insert_resource(PerspectiveView { transform: *cam_tf });
-        }
-        let plane_y = edit.layer as f32 * LAYER_PITCH;
-        *cam_tf = Transform::from_xyz(0.0, plane_y + 200.0, 0.0)
-            .looking_at(Vec3::new(0.0, plane_y, 0.0), Vec3::Z);
+        // Hand-controlled top-down ortho (edit_pan_zoom). Disable the orbit so Left
+        // stays free for picking. apply_fit sets the exact transform + scale.
+        pan.enabled = false;
         *proj = Projection::Orthographic(OrthographicProjection {
-            scale: 15.0,
+            scale: 12.0,
             ..OrthographicProjection::default_3d()
         });
-    } else if let Some(saved) = persp {
-        *cam_tf = saved.transform;
+    } else {
+        // PanOrbitCamera drives a perspective orbit.
+        pan.enabled = true;
         *proj = Projection::default();
     }
+    pending_fit.0 = true;
+}
+
+/// World-space AABB (min, max) over occupied cells, optionally one layer. None if
+/// nothing is occupied in scope. Half-cell margins so a single cell has real extent.
+fn content_bounds(grid: &Grid, only_layer: Option<i32>) -> Option<(Vec3, Vec3)> {
+    let half = Vec3::new(CELL_PITCH * 0.5, LAYER_PITCH * 0.5, CELL_PITCH * 0.5);
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut any = false;
+    for (c, _) in grid.occupied_cells() {
+        if only_layer.is_some_and(|l| c.layer != l) {
+            continue;
+        }
+        let w = c.to_world();
+        min = min.min(w - half);
+        max = max.max(w + half);
+        any = true;
+    }
+    any.then_some((min, max))
+}
+
+/// Frame the camera on the current content (or the origin when empty). Edit:
+/// top-down ortho over the current layer. View: set the orbit focus + radius.
+/// Consumes a `PendingFit`. This framing IS the fix for the edit empty-screen case.
+fn apply_fit(
+    mut pending: ResMut<PendingFit>,
+    edit: Res<EditState>,
+    grid: Res<GridRes>,
+    mut cam_q: Query<(&mut Transform, &mut Projection, &mut PanOrbitCamera), With<MainCamera>>,
+) {
+    if !pending.0 {
+        return;
+    }
+    pending.0 = false;
+    let Ok((mut tf, mut proj, mut pan)) = cam_q.get_single_mut() else {
+        return;
+    };
+    if edit.edit_mode {
+        let plane_y = edit.layer as f32 * LAYER_PITCH;
+        let (min, max) = content_bounds(&grid.0, Some(edit.layer))
+            .unwrap_or((Vec3::new(-3.0, plane_y, -3.0), Vec3::new(3.0, plane_y, 3.0)));
+        let center = (min + max) * 0.5;
+        let span = (max - min).max(Vec3::splat(2.0));
+        *tf = Transform::from_xyz(center.x, plane_y + 100.0, center.z)
+            .looking_at(Vec3::new(center.x, plane_y, center.z), Vec3::Z);
+        *proj = Projection::Orthographic(OrthographicProjection {
+            // scale ≈ world units shown; +margin, min floor. (Matches the old
+            // hand-picked 15 for the default scene.)
+            scale: (span.x.max(span.z) + 6.0).max(8.0),
+            ..OrthographicProjection::default_3d()
+        });
+    } else {
+        let (min, max) =
+            content_bounds(&grid.0, None).unwrap_or((Vec3::splat(-3.0), Vec3::splat(3.0)));
+        let center = (min + max) * 0.5;
+        let radius = (max - min).length().max(4.0) + 4.0;
+        pan.focus = center;
+        pan.target_focus = center;
+        pan.radius = Some(radius);
+        pan.target_radius = radius;
+    }
+}
+
+/// Edit-mode camera control: right-drag pans across the layer plane, scroll zooms
+/// the orthographic scale. (View mode is PanOrbitCamera's job.) Left is untouched so
+/// picking owns it. Skips frames where egui wants the pointer.
+fn edit_pan_zoom(
+    edit: Res<EditState>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    mut motion: EventReader<MouseMotion>,
+    mut wheel: EventReader<MouseWheel>,
+    mut cam_q: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
+    mut contexts: EguiContexts,
+) {
+    if !edit.edit_mode || contexts.ctx_mut().wants_pointer_input() {
+        motion.clear();
+        wheel.clear();
+        return;
+    }
+    let Ok((mut tf, mut proj)) = cam_q.get_single_mut() else {
+        motion.clear();
+        wheel.clear();
+        return;
+    };
+    let scale = if let Projection::Orthographic(o) = &*proj {
+        o.scale
+    } else {
+        1.0
+    };
+    // Right-drag pan (grab feel: content follows the cursor). k scales with zoom so
+    // the feel is constant; sign chosen for grab — flip if it feels inverted.
+    if mouse.pressed(MouseButton::Right) {
+        let delta = motion.read().fold(Vec2::ZERO, |a, m| a + m.delta);
+        let k = scale / 700.0;
+        tf.translation.x -= delta.x * k;
+        tf.translation.z += delta.y * k;
+    } else {
+        motion.clear();
+    }
+    // Scroll zoom.
+    let scroll = wheel.read().fold(0.0, |a, w| a + w.y);
+    if scroll != 0.0
+        && let Projection::Orthographic(o) = &mut *proj {
+            o.scale = (o.scale * (1.0 - scroll * 0.1)).clamp(1.0, 300.0);
+        }
 }
 
 // ── Edit click handling ───────────────────────────────────────────────────────
@@ -419,6 +721,7 @@ fn handle_edit_click(
     mut sim: ResMut<Sim>,
     mut edit: ResMut<EditState>,
     mut cost: ResMut<CostReadout>,
+    mut history: ResMut<History>,
     mut contexts: EguiContexts,
 ) {
     if !edit.edit_mode {
@@ -477,6 +780,7 @@ fn handle_edit_click(
 
         Tool::Place => {
             if contents == CellContents::Empty {
+                history.record(&grid.0, &routes.0);
                 let ok = {
                     let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
                     ops.place_neuron(cell, edit.place_kind)
@@ -519,6 +823,7 @@ fn handle_edit_click(
                         }
                         Some(path) => {
                             let tree = PathTree::from_path(path).unwrap();
+                            history.record(&grid.0, &routes.0);
                             let ok = {
                                 let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
                                 ops.place_edge(tree, 1.0, 1.0, false, None)
@@ -544,6 +849,7 @@ fn handle_edit_click(
                 warn!("[Delete] cell {:?} is not a neuron", cell);
                 return;
             }
+            history.record(&grid.0, &routes.0);
             let result = {
                 let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
                 ops.remove_neuron(cell)
@@ -565,6 +871,7 @@ fn handle_edit_click(
                 warn!("[Replace] cell {:?} is not a neuron", cell);
                 return;
             }
+            history.record(&grid.0, &routes.0);
             let result = {
                 let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
                 ops.replace_kind(cell, edit.place_kind)
@@ -618,6 +925,7 @@ fn handle_edit_click(
                     let other = if src_is_root { leaf } else { root };
                     recorded.push((other, src_is_root, edge.thickness_d, edge.weight));
                 }
+                history.record(&grid.0, &routes.0);
                 // Remove source (cascades its edges) then place it at the destination.
                 {
                     let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
@@ -746,26 +1054,98 @@ fn draw_neuron_outlines(grid: Res<GridRes>, mut gizmos: Gizmos) {
 
 // ── Lattice gizmo ─────────────────────────────────────────────────────────────
 
-/// Draw the cell lattice as empty wireframe boxes over a fixed window, for the
-/// current layer (bright) and its immediate neighbors (dim). Reserved volume.
-fn draw_lattice(mut gizmos: Gizmos, edit: Res<EditState>) {
-    const HALF: i32 = 10; // window radius in cells (x and y)
-    for dl in -1..=1 {
-        let layer = edit.layer + dl;
-        let bright = dl == 0;
-        let color = if bright {
-            Color::srgba(0.55, 0.55, 0.62, 0.9)
-        } else {
-            Color::srgba(0.30, 0.30, 0.35, 0.25)
-        };
-        for x in -HALF..=HALF {
-            for y in -HALF..=HALF {
-                let center = CellCoord::new(layer, x, y).to_world();
-                gizmos.cuboid(
-                    Transform::from_translation(center)
-                        .with_scale(Vec3::new(CELL_PITCH, LAYER_PITCH, CELL_PITCH)),
-                    color,
+/// Inclusive cell-index bounds (min_x, max_x, min_y, max_y) over occupied cells,
+/// optionally one layer. None if empty.
+fn cell_xy_bounds(grid: &Grid, only_layer: Option<i32>) -> Option<(i32, i32, i32, i32)> {
+    let mut b: Option<(i32, i32, i32, i32)> = None;
+    for (c, _) in grid.occupied_cells() {
+        if only_layer.is_some_and(|l| c.layer != l) {
+            continue;
+        }
+        b = Some(match b {
+            None => (c.x, c.x, c.y, c.y),
+            Some((minx, maxx, miny, maxy)) => {
+                (minx.min(c.x), maxx.max(c.x), miny.min(c.y), maxy.max(c.y))
+            }
+        });
+    }
+    b
+}
+
+/// Inclusive occupied layer range. None if empty.
+fn layer_bounds(grid: &Grid) -> Option<(i32, i32)> {
+    let mut b: Option<(i32, i32)> = None;
+    for (c, _) in grid.occupied_cells() {
+        b = Some(match b {
+            None => (c.layer, c.layer),
+            Some((lo, hi)) => (lo.min(c.layer), hi.max(c.layer)),
+        });
+    }
+    b
+}
+
+/// Draw the cell lattice BOUNDED to the circuit (+1 cell of padding), so it grows
+/// with the circuit instead of filling the screen. Edit mode: a clean 2D grid of the
+/// current layer with a bright boundary frame. View mode: transparent wireframe
+/// cells across the occupied layers (a bounded "rubik's cube"), current layer
+/// brighter.
+fn draw_lattice(mut gizmos: Gizmos, edit: Res<EditState>, grid: Res<GridRes>) {
+    const PAD: i32 = 1;
+    let h = CELL_PITCH * 0.5;
+    if edit.edit_mode {
+        let (minx, maxx, miny, maxy) = cell_xy_bounds(&grid.0, Some(edit.layer))
+            .map(|(a, b, c, d)| (a - PAD, b + PAD, c - PAD, d + PAD))
+            .unwrap_or((-4, 4, -4, 4));
+        let y = edit.layer as f32 * LAYER_PITCH;
+        let dim = Color::srgba(0.45, 0.45, 0.52, 0.5);
+        let frame = Color::srgba(0.70, 0.70, 0.80, 0.95);
+        for x in minx..=maxx {
+            for yy in miny..=maxy {
+                let c = CellCoord::new(edit.layer, x, yy).to_world();
+                gizmos.linestrip(
+                    [
+                        Vec3::new(c.x - h, y, c.z - h),
+                        Vec3::new(c.x + h, y, c.z - h),
+                        Vec3::new(c.x + h, y, c.z + h),
+                        Vec3::new(c.x - h, y, c.z + h),
+                        Vec3::new(c.x - h, y, c.z - h),
+                    ],
+                    dim,
                 );
+            }
+        }
+        let (x0, x1) = (minx as f32 * CELL_PITCH - h, maxx as f32 * CELL_PITCH + h);
+        let (z0, z1) = (miny as f32 * CELL_PITCH - h, maxy as f32 * CELL_PITCH + h);
+        gizmos.linestrip(
+            [
+                Vec3::new(x0, y, z0),
+                Vec3::new(x1, y, z0),
+                Vec3::new(x1, y, z1),
+                Vec3::new(x0, y, z1),
+                Vec3::new(x0, y, z0),
+            ],
+            frame,
+        );
+    } else {
+        let (minx, maxx, miny, maxy) = cell_xy_bounds(&grid.0, None)
+            .map(|(a, b, c, d)| (a - PAD, b + PAD, c - PAD, d + PAD))
+            .unwrap_or((-3, 3, -3, 3));
+        let (minl, maxl) = layer_bounds(&grid.0).unwrap_or((edit.layer, edit.layer));
+        for layer in minl..=maxl {
+            let color = if layer == edit.layer {
+                Color::srgba(0.55, 0.55, 0.62, 0.7)
+            } else {
+                Color::srgba(0.32, 0.32, 0.38, 0.3)
+            };
+            for x in minx..=maxx {
+                for yy in miny..=maxy {
+                    let center = CellCoord::new(layer, x, yy).to_world();
+                    gizmos.cuboid(
+                        Transform::from_translation(center)
+                            .with_scale(Vec3::new(CELL_PITCH, LAYER_PITCH, CELL_PITCH)),
+                        color,
+                    );
+                }
             }
         }
     }
@@ -858,6 +1238,62 @@ fn ui_top_bar(
     });
 }
 
+// ── egui file / history bar ─────────────────────────────────────────────────────
+
+/// Save / Load (rough serde dump) · Undo / Redo (snapshot stacks) · Fit. All four
+/// of the data ops share the §6 DTO + replay path; Fit just requests a reframe.
+fn ui_file_bar(
+    mut contexts: EguiContexts,
+    mut grid: ResMut<GridRes>,
+    mut routes: ResMut<RoutesRes>,
+    mut sim: ResMut<Sim>,
+    mut cost: ResMut<CostReadout>,
+    mut history: ResMut<History>,
+    mut pending_fit: ResMut<PendingFit>,
+) {
+    egui::TopBottomPanel::top("file_bar").show(contexts.ctx_mut(), |ui| {
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                save_to_file(&grid.0, &routes.0);
+            }
+            if ui.button("Load").clicked()
+                && let Some(loaded) = load_from_file() {
+                    history.record(&grid.0, &routes.0);
+                    restore(&loaded, &mut grid.0, &mut routes.0);
+                    sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
+                    pending_fit.0 = true;
+                }
+            ui.separator();
+            let can_undo = !history.undo.is_empty();
+            let can_redo = !history.redo.is_empty();
+            if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked()
+                && let Some(prev) = history.undo.pop() {
+                    history.redo.push(capture(&grid.0, &routes.0));
+                    restore(&prev, &mut grid.0, &mut routes.0);
+                    sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
+                }
+            if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked()
+                && let Some(next) = history.redo.pop() {
+                    history.undo.push(capture(&grid.0, &routes.0));
+                    restore(&next, &mut grid.0, &mut routes.0);
+                    sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
+                }
+            ui.label(format!(
+                "undo {} · redo {}",
+                history.undo.len(),
+                history.redo.len()
+            ));
+            ui.separator();
+            if ui.button("Fit").clicked() {
+                pending_fit.0 = true;
+            }
+        });
+    });
+}
+
 // ── egui right panel: inspector ───────────────────────────────────────────────
 
 fn ui_inspector(
@@ -867,6 +1303,7 @@ fn ui_inspector(
     mut routes: ResMut<RoutesRes>,
     mut sim: ResMut<Sim>,
     mut cost: ResMut<CostReadout>,
+    mut history: ResMut<History>,
 ) {
     egui::SidePanel::right("inspector").show(contexts.ctx_mut(), |ui| {
         ui.heading("Inspector");
@@ -908,11 +1345,21 @@ fn ui_inspector(
                         ui.label(format!("Edge {:?}", eid));
                         let (w_lo, w_hi) = if plastic { (0.0, 1.0) } else { (0.1, 1.0) };
                         let mut changed = false;
-                        if ui.add(egui::Slider::new(&mut d, 0.1..=5.0).text("d (um)")).changed() {
+                        // record() on drag_started → one undo entry per drag, not per frame.
+                        let resp_d = ui.add(egui::Slider::new(&mut d, 0.1..=5.0).text("d (um)"));
+                        if resp_d.drag_started() {
+                            history.record(&grid.0, &routes.0);
+                        }
+                        if resp_d.changed() {
                             let _ = routes.0.set_edge_thickness(eid, d);
                             changed = true;
                         }
-                        if ui.add(egui::Slider::new(&mut w, w_lo..=w_hi).text("weight")).changed() {
+                        let resp_w =
+                            ui.add(egui::Slider::new(&mut w, w_lo..=w_hi).text("weight"));
+                        if resp_w.drag_started() {
+                            history.record(&grid.0, &routes.0);
+                        }
+                        if resp_w.changed() {
                             let _ = routes.0.set_edge_weight(eid, w);
                             changed = true;
                         }
@@ -952,6 +1399,13 @@ fn spawn_camera_and_light(mut commands: Commands) {
     commands.spawn((
         Camera3d::default(),
         Transform::from_xyz(2.0, 12.0, 14.0).looking_at(Vec3::new(1.5, 0.0, 3.0), Vec3::Y),
+        // View-mode orbit/zoom/pan. Disabled in edit mode (see sync_edit_camera);
+        // initial focus/radius are refined by the startup auto-fit.
+        PanOrbitCamera {
+            focus: Vec3::new(1.5, 0.0, 3.0),
+            radius: Some(22.0),
+            ..default()
+        },
         MainCamera,
     ));
     commands.spawn((
