@@ -303,7 +303,7 @@ fn is_six_neighbor(a: CellCoord, b: CellCoord) -> bool {
 }
 
 /// 6-邻居 cell 对之间的物理距离。同层步 = CELL_PITCH_UM、跨层步 = LAYER_HEIGHT_UM。
-fn segment_length_um(a: CellCoord, b: CellCoord) -> f32 {
+pub(crate) fn segment_length_um(a: CellCoord, b: CellCoord) -> f32 {
     use crate::constants::biology::{CELL_PITCH_UM, LAYER_HEIGHT_UM};
     if a.layer != b.layer {
         LAYER_HEIGHT_UM
