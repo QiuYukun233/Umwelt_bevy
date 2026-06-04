@@ -1,104 +1,165 @@
-//! Auto-router: same-layer, single-target, 4-connected BFS.
+//! Auto-router: 6-connected, single-target, weighted (Dijkstra) shortest physical
+//! length, cross-layer capable.
 //!
-//! Spec: `docs/superpowers/specs/2026-05-26-bevy-subsystem-c2-routing-design.md` §TBD.
-//! See [`route_same_layer`] for full contract.
+//! Spec: `docs/superpowers/specs/2026-06-03-cross-layer-connect-routing-design.md`.
+//! See [`route`] for the full contract.
 
 use crate::core::coord::CellCoord;
 use crate::core::grid::Grid;
 use crate::core::kind::CellContents;
+use crate::routing::path_tree::segment_length_um;
 use crate::routing::routes::Routes;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
-/// How many cells to expand beyond the bounding box of `from`/`to` when limiting the BFS search.
-/// Keeps search bounded on the unbounded sparse grid while giving the router enough room to
-/// navigate around a single obstacle cluster.
+/// How many cells to expand beyond the x/y bounding box of `from`/`to` when
+/// bounding the search on the unbounded sparse grid.
 const SEARCH_MARGIN: i32 = 12;
 
-/// Auto-route a wire between two same-layer neurons. Returns the full cell path
-/// INCLUDING both endpoints (ready for `PathTree::from_path`), or `None` if no
-/// route exists within the bounded search region. Same-layer, single-target,
-/// 4-connected. Intermediate cells must be free for wire (Empty in grid AND not
-/// already carrying an edge). The search is bounded to the bounding box of
-/// `from`/`to` expanded by `SEARCH_MARGIN` cells on each side, so it terminates
-/// on the unbounded grid.
+/// How many layers to expand beyond the `from`/`to` layer span, so "go up and
+/// over an obstacle" detours exist. Layers are 2× the cost of same-layer steps
+/// and the structure is functionally layered, so a small window suffices.
+/// (spec §3: the one tunable; bump only if playtest finds an unroutable case.)
+const LAYER_MARGIN: i32 = 1;
+
+/// Dijkstra frontier entry. Total order = (cost, then (layer, x, y)) so the
+/// priority-queue pop order is fully deterministic — half of what makes the
+/// returned path reproducible (the other half is strict-`<` relaxation below).
+#[derive(Clone, Copy)]
+struct Frontier {
+    cost: f32,
+    cell: CellCoord,
+}
+impl PartialEq for Frontier {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Frontier {}
+impl Ord for Frontier {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.cost
+            .total_cmp(&other.cost)
+            .then(self.cell.layer.cmp(&other.cell.layer))
+            .then(self.cell.x.cmp(&other.cell.x))
+            .then(self.cell.y.cmp(&other.cell.y))
+    }
+}
+impl PartialOrd for Frontier {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The six axis-aligned neighbours: ±x, ±y on the same layer, and ±1 layer.
+fn six_neighbors(c: CellCoord) -> [CellCoord; 6] {
+    [
+        CellCoord::new(c.layer, c.x + 1, c.y),
+        CellCoord::new(c.layer, c.x - 1, c.y),
+        CellCoord::new(c.layer, c.x, c.y + 1),
+        CellCoord::new(c.layer, c.x, c.y - 1),
+        CellCoord::new(c.layer + 1, c.x, c.y),
+        CellCoord::new(c.layer - 1, c.x, c.y),
+    ]
+}
+
+/// Auto-route a wire between two neurons on any layers. Returns the full cell
+/// path INCLUDING both endpoints (ready for `PathTree::from_path`), or `None` if
+/// no route exists within the bounded search region.
 ///
-/// Returns `None` when:
-/// - `from.layer != to.layer` (cross-layer routing not supported)
-/// - `from == to` (degenerate self-edge)
-/// - `to` is unreachable within the bounded search region
-pub fn route_same_layer(
+/// 6-connected, single-target, **weighted shortest physical length** (Dijkstra):
+/// each step's cost is its physical length via [`segment_length_um`] — same-layer
+/// = `CELL_PITCH_UM`, cross-layer = `LAYER_HEIGHT_UM`. Weighting (not raw BFS) is
+/// load-bearing: BFS minimises step count, and since a layer hop is 2× the cost,
+/// in the presence of obstacles BFS would pick "fewer-steps-but-physically-longer"
+/// cross-layer detours, yielding non-cost-optimal wire. Cost-optimal routing is
+/// the core of the game, so the auto-router must preserve it. With equal weights
+/// Dijkstra ≡ BFS, so same-layer results don't regress.
+///
+/// Intermediate cells must be free for wire (Empty in grid AND not already
+/// carrying an edge); the target endpoint is always allowed. Search is bounded to
+/// the `from`/`to` bounding box expanded by `SEARCH_MARGIN` (x, y) and
+/// `LAYER_MARGIN` (layer), so it terminates on the unbounded grid.
+///
+/// Returns `None` when `from == to` (degenerate self-edge) or `to` is unreachable
+/// within the bounded region.
+pub fn route(
     grid: &Grid,
     routes: &Routes,
     from: CellCoord,
     to: CellCoord,
 ) -> Option<Vec<CellCoord>> {
-    if from.layer != to.layer {
-        return None;
-    }
     if from == to {
         return None;
     }
 
-    let layer = from.layer;
     let min_x = from.x.min(to.x) - SEARCH_MARGIN;
     let max_x = from.x.max(to.x) + SEARCH_MARGIN;
     let min_y = from.y.min(to.y) - SEARCH_MARGIN;
     let max_y = from.y.max(to.y) + SEARCH_MARGIN;
+    let min_layer = from.layer.min(to.layer) - LAYER_MARGIN;
+    let max_layer = from.layer.max(to.layer) + LAYER_MARGIN;
 
-    let mut queue: VecDeque<CellCoord> = VecDeque::new();
-    let mut visited: HashSet<CellCoord> = HashSet::new();
+    let mut dist: HashMap<CellCoord, f32> = HashMap::new();
     let mut came_from: HashMap<CellCoord, CellCoord> = HashMap::new();
+    let mut finalized: HashSet<CellCoord> = HashSet::new();
+    let mut heap: BinaryHeap<Reverse<Frontier>> = BinaryHeap::new();
 
-    queue.push_back(from);
-    visited.insert(from);
+    dist.insert(from, 0.0);
+    heap.push(Reverse(Frontier { cost: 0.0, cell: from }));
 
-    while let Some(current) = queue.pop_front() {
-        if current == to {
-            // Reconstruct path from `to` back to `from`.
-            let mut path = Vec::new();
+    while let Some(Reverse(Frontier { cost, cell })) = heap.pop() {
+        if cell == to {
+            // Reconstruct from `to` back to `from`.
+            let mut path = vec![to];
             let mut node = to;
-            loop {
-                path.push(node);
-                if node == from {
-                    break;
-                }
+            while node != from {
                 node = came_from[&node];
+                path.push(node);
             }
             path.reverse();
             return Some(path);
         }
+        if !finalized.insert(cell) {
+            continue; // stale duplicate; already finalized at a lower cost
+        }
 
-        // 4-connected neighbours on the same layer.
-        let neighbours = [
-            CellCoord::new(layer, current.x + 1, current.y),
-            CellCoord::new(layer, current.x - 1, current.y),
-            CellCoord::new(layer, current.x, current.y + 1),
-            CellCoord::new(layer, current.x, current.y - 1),
-        ];
-
-        for nb in neighbours {
-            if visited.contains(&nb) {
+        for nb in six_neighbors(cell) {
+            if finalized.contains(&nb) {
                 continue;
             }
-            // Bounds check.
             if nb.x < min_x || nb.x > max_x || nb.y < min_y || nb.y > max_y {
                 continue;
             }
-            // Traversability: the target endpoint is always allowed; `from` is already in
-            // `visited` so it can't re-enter the queue; every other cell must be free for wire.
+            if nb.layer < min_layer || nb.layer > max_layer {
+                continue;
+            }
+            // Traversability: the target endpoint is always allowed; every other
+            // cell must be free for wire. (Unchanged from the same-layer router.)
             let traversable = if nb == to {
                 true
             } else {
                 grid.get(nb) == CellContents::Empty && routes.edge_at_wire_cell(nb).is_none()
             };
-            if traversable {
-                visited.insert(nb);
-                came_from.insert(nb, current);
-                queue.push_back(nb);
+            if !traversable {
+                continue;
+            }
+            let nd = cost + segment_length_um(cell, nb);
+            // Strict-`<` relaxation: update the predecessor ONLY on strictly
+            // smaller cost. On equal cost we must NOT overwrite — otherwise the
+            // first-relaxer (i.e. insertion/processing order) wins from the back
+            // door and the (layer,x,y) tie-break is defeated (spec §3).
+            let better = match dist.get(&nb) {
+                None => true,
+                Some(&d) => nd < d,
+            };
+            if better {
+                dist.insert(nb, nd);
+                came_from.insert(nb, cell);
+                heap.push(Reverse(Frontier { cost: nd, cell: nb }));
             }
         }
     }
-
     None
 }
 
@@ -138,7 +199,7 @@ mod tests {
             (c(0, 4, 0), NeuronKind::Motor),
         ]);
 
-        let path = route_same_layer(&grid, &routes, c(0, 0, 0), c(0, 4, 0))
+        let path = route(&grid, &routes, c(0, 0, 0), c(0, 4, 0))
             .expect("straight clear path must succeed");
 
         // Correct endpoints.
@@ -185,7 +246,7 @@ mod tests {
             (c(0, 3, 0), NeuronKind::InterExc),
         ]);
 
-        let path = route_same_layer(&grid, &routes, c(0, 0, 0), c(0, 4, 0))
+        let path = route(&grid, &routes, c(0, 0, 0), c(0, 4, 0))
             .expect("detour path must exist");
 
         assert_eq!(*path.first().unwrap(), c(0, 0, 0));
@@ -281,7 +342,7 @@ mod tests {
             ops.place_neuron(c(0, 3, 1), NeuronKind::InterExc).unwrap();
         }
 
-        let path = route_same_layer(&grid, &routes, c(0, 0, 2), c(0, 4, 2))
+        let path = route(&grid, &routes, c(0, 0, 2), c(0, 4, 2))
             .expect("route for new pair must exist");
 
         assert_eq!(*path.first().unwrap(), c(0, 0, 2));
@@ -322,41 +383,34 @@ mod tests {
     // -----------------------------------------------------------------------
     #[test]
     fn no_route_when_boxed_in() {
-        // Fully enclose `to` with obstacle neurons on all 4 same-layer neighbours.
+        // 6-connected: must fence all SIX neighbours of `to`, including ±layer,
+        // else the router escapes over the top.
         let (grid, routes) = setup(&[
             (c(0, 0, 0), NeuronKind::SensorOn),   // from
             (c(0, 5, 5), NeuronKind::Motor),       // to
-            // 4 neighbours of to:
             (c(0, 4, 5), NeuronKind::InterExc),
             (c(0, 6, 5), NeuronKind::InterExc),
             (c(0, 5, 4), NeuronKind::InterExc),
             (c(0, 5, 6), NeuronKind::InterExc),
+            (c(1, 5, 5), NeuronKind::InterExc),    // +layer neighbour
+            (c(-1, 5, 5), NeuronKind::InterExc),   // -layer neighbour
         ]);
 
-        let result = route_same_layer(&grid, &routes, c(0, 0, 0), c(0, 5, 5));
-        assert!(result.is_none(), "boxed-in target must return None");
-    }
-
-    // -----------------------------------------------------------------------
-    // Test 5: Cross-layer and self-edge → None
-    // -----------------------------------------------------------------------
-    #[test]
-    fn different_layers_returns_none() {
-        let (grid, routes) = setup(&[
-            (c(0, 0, 0), NeuronKind::SensorOn),
-            (c(1, 0, 0), NeuronKind::Motor),
-        ]);
+        let result = route(&grid, &routes, c(0, 0, 0), c(0, 5, 5));
         assert!(
-            route_same_layer(&grid, &routes, c(0, 0, 0), c(1, 0, 0)).is_none(),
-            "cross-layer must return None"
+            result.is_none(),
+            "fully boxed-in (6 neighbours) target must return None"
         );
     }
 
+    // -----------------------------------------------------------------------
+    // Test 5: Self-edge → None (cross-layer now routes — see cross_layer_* tests)
+    // -----------------------------------------------------------------------
     #[test]
     fn from_equals_to_returns_none() {
         let (grid, routes) = setup(&[(c(0, 0, 0), NeuronKind::SensorOn)]);
         assert!(
-            route_same_layer(&grid, &routes, c(0, 0, 0), c(0, 0, 0)).is_none(),
+            route(&grid, &routes, c(0, 0, 0), c(0, 0, 0)).is_none(),
             "from == to must return None"
         );
     }
@@ -370,10 +424,83 @@ mod tests {
             (c(0, 0, 0), NeuronKind::SensorOn),
             (c(0, 3, 0), NeuronKind::Motor),
         ]);
-        let path = route_same_layer(&grid, &routes, c(0, 0, 0), c(0, 3, 0))
+        let path = route(&grid, &routes, c(0, 0, 0), c(0, 3, 0))
             .expect("clear path must succeed");
 
         // Must not panic; confirms path is contiguous and forms a valid tree.
         let _tree = PathTree::from_path(path).unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // Cross-layer (6-connected, weighted) tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cross_layer_vertical_hop() {
+        // Two neurons one layer apart, directly above each other.
+        let (grid, routes) = setup(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(1, 0, 0), NeuronKind::Motor),
+        ]);
+        let path = route(&grid, &routes, c(0, 0, 0), c(1, 0, 0))
+            .expect("vertical hop must route");
+        assert_eq!(path, vec![c(0, 0, 0), c(1, 0, 0)]);
+    }
+
+    #[test]
+    fn cross_layer_through_intermediate_layer() {
+        // from L0 to L2, passing through an empty cell on L1.
+        let (grid, routes) = setup(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(2, 0, 0), NeuronKind::Motor),
+        ]);
+        let path = route(&grid, &routes, c(0, 0, 0), c(2, 0, 0))
+            .expect("two-layer hop must route");
+        assert_eq!(path, vec![c(0, 0, 0), c(1, 0, 0), c(2, 0, 0)]);
+    }
+
+    #[test]
+    fn weighted_prefers_same_layer_at_equal_step_count() {
+        // from=(0,0,0) to=(0,2,0), direct x-path blocked at (0,1,0).
+        // Same-layer detour: 4 steps = 20μm. Cross-layer detour
+        // (0,0,0)->(1,0,0)->(1,1,0)->(1,2,0)->(0,2,0): also 4 steps but 30μm.
+        // BFS (step count) would tie; weighted Dijkstra must pick the 20μm
+        // same-layer path. This is the whole reason the router is weighted.
+        let (grid, routes) = setup(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::Motor),
+            (c(0, 1, 0), NeuronKind::InterExc), // blocks the direct x-path
+        ]);
+        let path = route(&grid, &routes, c(0, 0, 0), c(0, 2, 0))
+            .expect("detour must route");
+        assert!(
+            path.windows(2).all(|w| w[0].layer == w[1].layer),
+            "weighted router must take the cheaper same-layer detour, not cross layers: {path:?}"
+        );
+        assert_eq!(path.len(), 5);
+    }
+
+    #[test]
+    fn cross_layer_taken_when_same_layer_detour_is_longer() {
+        // A wall on L0 at x=1 spanning y in [-2,2] forces any same-layer path to
+        // detour out to y=±3 (>= 40μm). Going up to L1 (open), across, and back
+        // down is 10+5+5+10 = 30μm. Dijkstra must take the cross-layer route.
+        let (grid, routes) = setup(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 2, 0), NeuronKind::Motor),
+            (c(0, 1, -2), NeuronKind::InterExc),
+            (c(0, 1, -1), NeuronKind::InterExc),
+            (c(0, 1, 0), NeuronKind::InterExc),
+            (c(0, 1, 1), NeuronKind::InterExc),
+            (c(0, 1, 2), NeuronKind::InterExc),
+        ]);
+        let path = route(&grid, &routes, c(0, 0, 0), c(0, 2, 0))
+            .expect("cross-layer route must exist");
+        assert_eq!(*path.first().unwrap(), c(0, 0, 0));
+        assert_eq!(*path.last().unwrap(), c(0, 2, 0));
+        assert!(
+            path.windows(2).any(|w| w[0].layer != w[1].layer),
+            "expected a cross-layer hop when the same-layer go-around is longer: {path:?}"
+        );
     }
 }

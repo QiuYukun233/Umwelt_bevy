@@ -25,4 +25,4 @@ pub use plugin::{RoutesPlugin, RoutesRes};
 pub use render::RoutesRenderPlugin;
 pub use cost::OrganStatic;
 pub use export::{to_module_json, SCHEMA_VERSION};
-pub use pathfind::route_same_layer;
+pub use pathfind::route;
