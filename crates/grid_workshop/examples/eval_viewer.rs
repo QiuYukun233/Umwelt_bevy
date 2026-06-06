@@ -365,7 +365,10 @@ fn main() {
             Update,
             (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
         )
-        .add_systems(Update, (draw_lattice, draw_neuron_outlines, draw_struts))
+        .add_systems(
+            Update,
+            (draw_lattice, draw_neuron_outlines, draw_struts, draw_connect_source),
+        )
         // egui panels run before the world pick AND before edit_pan_zoom, so the
         // pointer-over-panel gate (`wants_pointer_input`) reads fresh state.
         .add_systems(
@@ -488,6 +491,12 @@ fn handle_keys(
     if keys.just_pressed(KeyCode::Tab) {
         edit.edit_mode = !edit.edit_mode;
         info!("[Tab] edit_mode = {}", edit.edit_mode);
+    }
+
+    // --- Esc: cancel any pending Connect/Move source (Space is Play/Pause) ---
+    if keys.just_pressed(KeyCode::Escape) {
+        edit.connect_from = None;
+        edit.move_from = None;
     }
 
     // --- Sim controls (work in both modes) ---
@@ -830,7 +839,11 @@ fn handle_edit_click(
 
         Tool::Connect => {
             if !matches!(contents, CellContents::Neuron(_)) {
-                warn!("[Connect] cell {:?} is not a neuron", cell);
+                if edit.connect_from.take().is_some() {
+                    info!("[Connect] cancelled (clicked empty cell)");
+                } else {
+                    warn!("[Connect] cell {:?} is not a neuron", cell);
+                }
                 return;
             }
             match edit.connect_from {
@@ -1080,6 +1093,31 @@ fn draw_neuron_outlines(grid: Res<GridRes>, mut gizmos: Gizmos) {
     }
 }
 
+/// When a Connect source is pending, mark its (x,y) projected onto the CURRENT
+/// edit layer (white cuboid) + a short vertical stub toward the real source
+/// layer — so the user sees where they're connecting from after switching layers
+/// (the source itself is off on another layer, off-screen). Edit mode only.
+fn draw_connect_source(edit: Res<EditState>, mut gizmos: Gizmos) {
+    if !edit.edit_mode {
+        return;
+    }
+    let Some(src) = edit.connect_from else {
+        return;
+    };
+    let proj = CellCoord::new(edit.layer, src.x, src.y).to_world();
+    let mark = Color::srgb(1.0, 1.0, 1.0);
+    gizmos.cuboid(
+        Transform::from_translation(proj).with_scale(Vec3::splat(0.7)),
+        mark,
+    );
+    let dl = (src.layer - edit.layer) as f32;
+    if dl != 0.0 {
+        // Layer maps to world-Y (see to_world / draw_lattice); stub points up/down.
+        let tip = proj + Vec3::new(0.0, dl.signum() * CELL_PITCH * 0.8, 0.0);
+        gizmos.linestrip([proj, tip], mark);
+    }
+}
+
 // ── Lattice gizmo ─────────────────────────────────────────────────────────────
 
 /// Inclusive cell-index bounds (min_x, max_x, min_y, max_y) over occupied cells,
@@ -1234,6 +1272,7 @@ fn ui_top_bar(
     mut sim: ResMut<Sim>,
     mut edit: ResMut<EditState>,
     cost: Res<CostReadout>,
+    grid: Res<GridRes>,
 ) {
     egui::TopBottomPanel::top("top_bar").show(contexts.ctx_mut(), |ui| {
         ui.horizontal(|ui| {
@@ -1262,6 +1301,21 @@ fn ui_top_bar(
                 "cost  vol {:.0} um3   memb {:.0} um2   static {:.0} pJ/s",
                 cost.volume_um3, cost.membrane_um2, cost.static_pj_s
             ));
+            if let Some(src) = edit.connect_from {
+                let kind_txt = match grid.0.get(src) {
+                    CellContents::Neuron(k) => format!("{k:?}"),
+                    _ => "?".into(),
+                };
+                let dl = src.layer - edit.layer;
+                ui.separator();
+                ui.colored_label(
+                    egui::Color32::from_rgb(0xFF, 0xD0, 0x60),
+                    format!(
+                        "connecting from {kind_txt}@L{} ({},{})  Δlayer {dl:+}",
+                        src.layer, src.x, src.y
+                    ),
+                );
+            }
         });
     });
 }
