@@ -30,7 +30,7 @@ use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin, PanOrbitCameraS
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::{
-    route_same_layer, CellContents, CellCoord, EdgeId, EdgeOps, Grid, GridPlugin, GridRes,
+    route, CellContents, CellCoord, EdgeId, EdgeOps, Grid, GridPlugin, GridRes,
     NeuronKind, PathEndpoint, PathTree, Routes, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
 };
 use serde::{Deserialize, Serialize};
@@ -844,7 +844,7 @@ fn handle_edit_click(
                 Some(from) => {
                     edit.connect_from = None;
                     // Route
-                    let path = route_same_layer(&grid.0, &routes.0, from, cell);
+                    let path = route(&grid.0, &routes.0, from, cell);
                     match path {
                         None => {
                             warn!("[Connect] no route from {:?} to {:?}", from, cell);
@@ -972,7 +972,7 @@ fn handle_edit_click(
                 let (mut reconnected, mut dropped) = (0u32, 0u32);
                 for (other, src_is_root, th, w) in recorded {
                     let (from, to) = if src_is_root { (cell, other) } else { (other, cell) };
-                    if let Some(path) = route_same_layer(&grid.0, &routes.0, from, to) {
+                    if let Some(path) = route(&grid.0, &routes.0, from, to) {
                         let tree = PathTree::from_path(path).unwrap();
                         let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
                         match ops.place_edge(tree, th, w, false, None) {
