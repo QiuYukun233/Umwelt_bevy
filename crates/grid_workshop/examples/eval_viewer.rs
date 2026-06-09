@@ -382,72 +382,18 @@ fn main() {
 
 // ── Scene setup ───────────────────────────────────────────────────────────────
 
+/// Coords occupied by fixed I/O pins — front-end consults this to make pins
+/// non-deletable / non-movable / reject-drop (§4.2.2). Populated by `build_scene`.
+#[derive(Resource)]
+// `.0` is consumed by the Phase D modeless dispatch + fixed-pin guards; remove this
+// allow when that lands.
+#[allow(dead_code)]
+struct FixedPins(grid_workshop::build_ui::fixture::FixedPinSet);
+
 fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: ResMut<RoutesRes>) {
-    {
-        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-
-        // --- feedforward chain ---
-        ops.place_neuron(CellCoord::new(0, 0, 0), NeuronKind::SensorOn).unwrap();
-        ops.place_neuron(CellCoord::new(0, 2, 0), NeuronKind::InterExc).unwrap();
-        ops.place_neuron(CellCoord::new(0, 4, 0), NeuronKind::Motor).unwrap();
-        let chain1 = PathTree::from_path(vec![
-            CellCoord::new(0, 0, 0),
-            CellCoord::new(0, 1, 0),
-            CellCoord::new(0, 2, 0),
-        ])
-        .unwrap();
-        ops.place_edge(chain1, 1.0, 1.0, false, None).unwrap();
-        let chain2 = PathTree::from_path(vec![
-            CellCoord::new(0, 2, 0),
-            CellCoord::new(0, 3, 0),
-            CellCoord::new(0, 4, 0),
-        ])
-        .unwrap();
-        ops.place_edge(chain2, 1.0, 1.0, false, None).unwrap();
-
-        // --- mutual-inhibition pair (A <-> B), each tonically driven ---
-        ops.place_neuron(CellCoord::new(0, -2, 6), NeuronKind::SensorOn).unwrap();
-        ops.place_neuron(CellCoord::new(0, 0, 6), NeuronKind::InterInh).unwrap(); // A
-        ops.place_neuron(CellCoord::new(0, 4, 6), NeuronKind::InterInh).unwrap(); // B
-        ops.place_neuron(CellCoord::new(0, 6, 6), NeuronKind::SensorOn).unwrap();
-
-        let drive_a = PathTree::from_path(vec![
-            CellCoord::new(0, -2, 6),
-            CellCoord::new(0, -1, 6),
-            CellCoord::new(0, 0, 6),
-        ])
-        .unwrap();
-        ops.place_edge(drive_a, 1.0, 1.0, false, None).unwrap();
-        let drive_b = PathTree::from_path(vec![
-            CellCoord::new(0, 6, 6),
-            CellCoord::new(0, 5, 6),
-            CellCoord::new(0, 4, 6),
-        ])
-        .unwrap();
-        ops.place_edge(drive_b, 1.0, 1.0, false, None).unwrap();
-        // A -> B (inhibitory, source is InterInh) along y=6
-        let a_to_b = PathTree::from_path(vec![
-            CellCoord::new(0, 0, 6),
-            CellCoord::new(0, 1, 6),
-            CellCoord::new(0, 2, 6),
-            CellCoord::new(0, 3, 6),
-            CellCoord::new(0, 4, 6),
-        ])
-        .unwrap();
-        ops.place_edge(a_to_b, 1.0, 1.0, false, None).unwrap();
-        // B -> A (inhibitory) along y=7 to avoid reusing A->B wire cells
-        let b_to_a = PathTree::from_path(vec![
-            CellCoord::new(0, 4, 6),
-            CellCoord::new(0, 4, 7),
-            CellCoord::new(0, 3, 7),
-            CellCoord::new(0, 2, 7),
-            CellCoord::new(0, 1, 7),
-            CellCoord::new(0, 0, 7),
-            CellCoord::new(0, 0, 6),
-        ])
-        .unwrap();
-        ops.place_edge(b_to_a, 1.0, 1.0, false, None).unwrap();
-    }
+    // Whole-ant integration fixture: 20 fixed I/O pins, no edges (the player wires
+    // free tissue between them). Replaces the old hand-built demo circuit. (§4.2.2①)
+    let fixed_pins = grid_workshop::build_ui::fixture::build_whole_ant(&mut grid.0, &mut routes.0);
 
     let topo = EvalTopology::compile(&grid.0, &routes.0);
     let state = EvalState::new(&topo);
@@ -470,6 +416,7 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
         membrane_um2: cost.total_membrane_um2,
         static_pj_s: cost.total_static_pj_s,
     });
+    commands.insert_resource(FixedPins(fixed_pins));
 }
 
 fn refresh_cost(grid: &grid_workshop::Grid, routes: &grid_workshop::Routes, cost: &mut CostReadout) {
