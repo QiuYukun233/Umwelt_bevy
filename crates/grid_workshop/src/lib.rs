@@ -5,6 +5,7 @@ pub mod debug;
 pub mod routing;
 pub mod constants;
 pub mod eval;
+pub mod build_ui;
 
 pub use core::coord::{CellCoord, CELL_PITCH, LAYER_PITCH};
 pub use core::grid::{Grid, PlaceError};
