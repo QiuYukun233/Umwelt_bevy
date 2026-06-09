@@ -8,3 +8,4 @@
 //! engine-coupling backdoor.
 
 pub mod fixture;
+pub mod orientation;
