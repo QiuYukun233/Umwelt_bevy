@@ -10,3 +10,4 @@
 pub mod fixture;
 pub mod orientation;
 pub mod overlap;
+pub mod routing_fsm;
