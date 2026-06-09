@@ -11,6 +11,7 @@ use crate::routing::path_tree::segment_length_um;
 use crate::routing::routes::Routes;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::RangeInclusive;
 
 /// How many cells to expand beyond the x/y bounding box of `from`/`to` when
 /// bounding the search on the unbounded sparse grid.
@@ -63,6 +64,31 @@ fn six_neighbors(c: CellCoord) -> [CellCoord; 6] {
     ]
 }
 
+/// Inclusive search window for the router, in cell coordinates. The front-end passes
+/// the workshop work frame (Q5c-A); [`route`] derives it from the from/to bounding box
+/// expanded by `SEARCH_MARGIN`/`LAYER_MARGIN`, preserving legacy behavior exactly.
+#[derive(Debug, Clone)]
+pub struct SearchBounds {
+    pub x: RangeInclusive<i32>,
+    pub y: RangeInclusive<i32>,
+    pub layer: RangeInclusive<i32>,
+}
+
+impl SearchBounds {
+    /// The legacy window: from/to bbox expanded by `m_xy` (x,y) and `m_l` (layer).
+    pub fn from_endpoints_with_margins(from: CellCoord, to: CellCoord, m_xy: i32, m_l: i32) -> Self {
+        SearchBounds {
+            x: (from.x.min(to.x) - m_xy)..=(from.x.max(to.x) + m_xy),
+            y: (from.y.min(to.y) - m_xy)..=(from.y.max(to.y) + m_xy),
+            layer: (from.layer.min(to.layer) - m_l)..=(from.layer.max(to.layer) + m_l),
+        }
+    }
+    #[inline]
+    pub fn contains(&self, c: CellCoord) -> bool {
+        self.x.contains(&c.x) && self.y.contains(&c.y) && self.layer.contains(&c.layer)
+    }
+}
+
 /// Auto-route a wire between two neurons on any layers. Returns the full cell
 /// path INCLUDING both endpoints (ready for `PathTree::from_path`), or `None` if
 /// no route exists within the bounded search region.
@@ -89,16 +115,23 @@ pub fn route(
     from: CellCoord,
     to: CellCoord,
 ) -> Option<Vec<CellCoord>> {
+    let bounds = SearchBounds::from_endpoints_with_margins(from, to, SEARCH_MARGIN, LAYER_MARGIN);
+    route_within(grid, routes, from, to, &bounds)
+}
+
+/// As [`route`], but confined to a caller-supplied `bounds` (the workshop work frame,
+/// Q5c-A) instead of the from/to bbox±margins. `route` is the legacy wrapper that
+/// reconstructs the historical bounds, so existing callers are byte-identical.
+pub fn route_within(
+    grid: &Grid,
+    routes: &Routes,
+    from: CellCoord,
+    to: CellCoord,
+    bounds: &SearchBounds,
+) -> Option<Vec<CellCoord>> {
     if from == to {
         return None;
     }
-
-    let min_x = from.x.min(to.x) - SEARCH_MARGIN;
-    let max_x = from.x.max(to.x) + SEARCH_MARGIN;
-    let min_y = from.y.min(to.y) - SEARCH_MARGIN;
-    let max_y = from.y.max(to.y) + SEARCH_MARGIN;
-    let min_layer = from.layer.min(to.layer) - LAYER_MARGIN;
-    let max_layer = from.layer.max(to.layer) + LAYER_MARGIN;
 
     let mut dist: HashMap<CellCoord, f32> = HashMap::new();
     let mut came_from: HashMap<CellCoord, CellCoord> = HashMap::new();
@@ -128,10 +161,7 @@ pub fn route(
             if finalized.contains(&nb) {
                 continue;
             }
-            if nb.x < min_x || nb.x > max_x || nb.y < min_y || nb.y > max_y {
-                continue;
-            }
-            if nb.layer < min_layer || nb.layer > max_layer {
+            if !bounds.contains(nb) {
                 continue;
             }
             // Traversability: the target endpoint is always allowed; every other
@@ -186,6 +216,45 @@ mod tests {
             }
         }
         (grid, routes)
+    }
+
+    // -----------------------------------------------------------------------
+    // route_within: frame-bounded search (Q5c-A)
+    // -----------------------------------------------------------------------
+    #[test]
+    fn route_within_equals_route_when_bounds_are_default_margins() {
+        // Parity: route_within with the SAME bbox±margins route() uses internally
+        // returns the identical path. (Guards the wrapper refactor.)
+        let (grid, routes) = setup(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 4, 0), NeuronKind::Motor),
+        ]);
+        let from = c(0, 0, 0);
+        let to = c(0, 4, 0);
+        let bounds = SearchBounds::from_endpoints_with_margins(from, to, SEARCH_MARGIN, LAYER_MARGIN);
+        assert_eq!(
+            route(&grid, &routes, from, to),
+            route_within(&grid, &routes, from, to, &bounds)
+        );
+    }
+
+    #[test]
+    fn route_within_tight_frame_excludes_detour() {
+        // A wall at x=1..=3 on y=0 forces a y-detour; a frame pinned to y==0 cannot
+        // contain it → None; loosening y by 1 lets it through.
+        let (grid, routes) = setup(&[
+            (c(0, 0, 0), NeuronKind::SensorOn),
+            (c(0, 4, 0), NeuronKind::Motor),
+            (c(0, 1, 0), NeuronKind::InterExc),
+            (c(0, 2, 0), NeuronKind::InterExc),
+            (c(0, 3, 0), NeuronKind::InterExc),
+        ]);
+        let from = c(0, 0, 0);
+        let to = c(0, 4, 0);
+        let tight = SearchBounds { x: -1..=5, y: 0..=0, layer: 0..=0 };
+        assert!(route_within(&grid, &routes, from, to, &tight).is_none());
+        let loose = SearchBounds { x: -1..=5, y: -1..=1, layer: 0..=0 };
+        assert!(route_within(&grid, &routes, from, to, &loose).is_some());
     }
 
     // -----------------------------------------------------------------------
