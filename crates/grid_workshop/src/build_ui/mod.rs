@@ -9,3 +9,4 @@
 
 pub mod fixture;
 pub mod orientation;
+pub mod overlap;
