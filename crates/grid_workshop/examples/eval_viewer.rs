@@ -26,9 +26,9 @@ use bevy::gizmos::config::GizmoConfigGroup;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
 use bevy::reflect::Reflect;
-use bevy::render::camera::ScalingMode;
+use bevy::render::camera::{ScalingMode, Viewport};
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
-use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin, PanOrbitCameraSystemSet};
+use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::build_ui::hit_region::{hit_region, HitRegion, DEFAULT_INNER_FRAC};
@@ -107,12 +107,12 @@ enum Selection {
     Edge(EdgeId),
 }
 
-/// Modeless edit state (§2: no `Tool` enum — every op is decided by press-target ×
-/// gesture in `pointer_interaction`). `place_kind` is the active rack swatch;
-/// `hover` is the neuron the cursor is over (for the §8-A rim hover hint).
+/// Modeless edit state (§2: no `Tool` enum, no edit/view mode — interaction is always
+/// on the 2D surface; the 3D view is read-only). `place_kind` is the active rack
+/// swatch; `hover` is the neuron the cursor is over (for the §8-A rim hover hint);
+/// `layer` is the 2D build plane.
 #[derive(Resource)]
 struct EditState {
-    edit_mode: bool,
     layer: i32,
     place_kind: NeuronKind,
     selected: Option<Selection>,
@@ -122,7 +122,6 @@ struct EditState {
 impl Default for EditState {
     fn default() -> Self {
         Self {
-            edit_mode: false,
             layer: 0,
             place_kind: NeuronKind::InterExc, // rack holds free tissue only (exc/inh/mod)
             selected: None,
@@ -270,14 +269,35 @@ fn kind_color_bevy(kind: NeuronKind) -> Color {
     Color::srgb(c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0)
 }
 
-// ── Camera marker ─────────────────────────────────────────────────────────────
+// ── Cameras: 2D build surface + 3D read-only cube, same screen (§1/§5.3) ──────
 
+/// The left 2D top-down orthographic build surface — owns picking + pan/zoom.
 #[derive(Component)]
-struct MainCamera;
+struct TwoDCamera;
 
-/// One-shot request to frame the camera on the current content (set by the Fit
-/// button, the `F` key, on load, and on every edit/view mode change). Consumed by
-/// `apply_fit`. This framing is also the fix for the edit empty-screen case.
+/// The right read-only 3D orbit camera.
+#[derive(Component)]
+struct ThreeDCamera;
+
+/// Split fraction: the 2D viewport takes this fraction of the window width, the 3D
+/// viewport the rest (§5.3 — divider is draggable via `drag_divider`).
+#[derive(Resource)]
+struct Split {
+    frac: f32,
+}
+impl Default for Split {
+    fn default() -> Self {
+        Self { frac: 0.6 }
+    }
+}
+
+/// True while the user is dragging the 2D|3D divider (so `pointer_interaction` ignores
+/// that drag).
+#[derive(Resource, Default)]
+struct DividerDrag(bool);
+
+/// One-shot request to frame BOTH cameras on the current content (set by the Fit
+/// button, the `F` key, on load, on layer change). Consumed by `apply_fit`.
 #[derive(Resource, Default)]
 struct PendingFit(bool);
 
@@ -471,25 +491,26 @@ fn main() {
         .init_resource::<Routing>()
         .init_resource::<Rack>()
         .init_resource::<Pointer>()
+        .init_resource::<Split>()
+        .init_resource::<DividerDrag>()
         .init_resource::<InputOverride>()
         .init_resource::<NodeHistory>()
         .init_resource::<CostReadout>()
         .init_resource::<History>()
         .init_resource::<PendingFit>()
-        // PanOrbitCamera writes the camera transform/projection in PostUpdate
-        // *unconditionally* (its `enabled` flag only gates input). Gate the whole
-        // set to view mode so it is fully inert in edit mode — there our own
-        // top-down ortho fit + pan/zoom own the camera. Each mode owns its camera;
-        // no cross-mode save/restore (apply_fit re-frames on every mode change).
-        .configure_sets(PostUpdate, PanOrbitCameraSystemSet.run_if(in_view_mode))
-        .add_systems(Startup, (build_scene, spawn_camera_and_light, configure_gizmos))
-        // Camera: detect mode change → frame content → apply edit-mode pan/zoom.
-        .add_systems(Update, (sync_edit_camera, apply_fit, edit_pan_zoom).chain())
+        .add_systems(Startup, (build_scene, spawn_cameras_and_light, configure_gizmos))
+        // Both cameras live at once (no mode): frame content, split the window into the
+        // 2D|3D viewports, gate orbit input to the 3D side, drive the 2D pan/zoom.
+        .add_systems(
+            Update,
+            (apply_fit, layout_viewports, panorbit_gate, edit_pan_zoom),
+        )
         .add_systems(
             Update,
             (
                 handle_keys,
-                pointer_interaction,
+                drag_divider,
+                pointer_interaction.run_if(not_dragging_divider),
                 advance_sim,
                 record_history,
                 color_by_activation,
@@ -541,14 +562,15 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
     let state = EvalState::new(&topo);
     let cost = routes.0.organ_static(&grid.0);
     info!(
-        "eval_viewer ready (MODELESS §2). Keys: Space play/pause | S step | Tab edit | F fit | [ ] layer | 1/2/3 swatch.\n\
-         Edit (no tools): neuron RIM press = start a wire (click-chain: click empties to anchor, R flip, Backspace retract, Esc cancel, click a target neuron/pin to finish).\n\
+        "eval_viewer ready (2D|3D same-screen §1, MODELESS §2). Keys: Space play/pause | S step | F fit | [ ] layer | 1/2/3 swatch.\n\
+         LEFT = 2D build surface (always editable): neuron RIM press = start a wire (click-chain: click empties to anchor, R flip, Backspace retract, Esc cancel, click a target neuron/pin to finish).\n\
          Neuron BODY: click = select, drag = move. Drag a rack swatch onto the grid = place / swap; drop a neuron on trash = delete.\n\
-         View mouse: left-drag orbit, right-drag pan, scroll zoom. Edit mouse: right-drag pan, scroll zoom.\n\
+         RIGHT = 3D read-only cube (orbit/zoom there). Drag the middle divider to resize. 2D mouse: right-drag pan, scroll zoom.\n\
          egui bar: Save/Load (rough json) · Undo/Redo · Fit.\n\
          COST volume={:.0} um3  membrane={:.0} um2  static={:.0} pJ/s",
         cost.total_volume_um3, cost.total_membrane_um2, cost.total_static_pj_s
     );
+    commands.insert_resource(PendingFit(true)); // frame both cameras on the first frame
     commands.insert_resource(InputOverride(vec![1.0; topo.sensor_count]));
     commands.insert_resource(Sim {
         topo,
@@ -588,13 +610,8 @@ fn handle_keys(
     routing: Res<Routing>,
     over: Res<InputOverride>,
 ) {
-    // --- Tab: toggle edit mode; camera swap is handled by sync_edit_camera ---
-    if keys.just_pressed(KeyCode::Tab) {
-        edit.edit_mode = !edit.edit_mode;
-        info!("[Tab] edit_mode = {}", edit.edit_mode);
-    }
-
-    // (Esc is handled in pointer_interaction: cancel a wire chain, else deselect.)
+    // (No Tab/edit-mode: the 2D surface is always editable; the 3D view is read-only.
+    //  Esc is handled in pointer_interaction: cancel a wire chain, else deselect.)
 
     // --- Sim controls (work in both modes) ---
     if keys.just_pressed(KeyCode::Space) {
@@ -648,47 +665,91 @@ fn handle_keys(
     }
 }
 
-/// Run condition: PanOrbitCamera's system set runs only in view mode (see main).
-fn in_view_mode(edit: Res<EditState>) -> bool {
-    !edit.edit_mode
-}
-
-/// On an edit/view mode change: toggle the orbit controller, set the projection
-/// type, and request a fit (`apply_fit` does the geometry). Both Tab and the egui
-/// Edit/View buttons drive `edit.edit_mode`, so both land here. The Local also makes
-/// this run once on the first frame (`last == None`) to initialise the view.
-fn sync_edit_camera(
-    edit: Res<EditState>,
-    mut last: Local<Option<bool>>,
-    mut cam_q: Query<(&mut Projection, &mut PanOrbitCamera), With<MainCamera>>,
-    mut pending_fit: ResMut<PendingFit>,
+/// Split the window into the 2D (left) and 3D (right) viewports each frame, by the
+/// `Split` fraction (physical px). Disjoint rects so each camera owns its half.
+fn layout_viewports(
+    windows: Query<&Window>,
+    split: Res<Split>,
+    mut twod: Query<&mut Camera, (With<TwoDCamera>, Without<ThreeDCamera>)>,
+    mut threed: Query<&mut Camera, (With<ThreeDCamera>, Without<TwoDCamera>)>,
 ) {
-    if *last == Some(edit.edit_mode) {
-        return;
-    }
-    *last = Some(edit.edit_mode);
-    let Ok((mut proj, mut pan)) = cam_q.get_single_mut() else {
+    let Ok(window) = windows.get_single() else {
         return;
     };
-    if edit.edit_mode {
-        // Hand-controlled top-down ortho (edit_pan_zoom). Disable the orbit so Left
-        // stays free for picking. apply_fit sets the exact transform + scale.
-        pan.enabled = false;
-        // FixedVertical = "show N world units tall", resolution-independent (unlike
-        // WindowSize, where scale is world-units-per-pixel). apply_fit overrides the
-        // exact height the same frame; this is just a sane placeholder.
-        *proj = Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::FixedVertical {
-                viewport_height: 30.0,
-            },
-            ..OrthographicProjection::default_3d()
-        });
-    } else {
-        // PanOrbitCamera drives a perspective orbit.
-        pan.enabled = true;
-        *proj = Projection::default();
+    let (w, h) = (window.physical_width(), window.physical_height());
+    if w == 0 || h == 0 {
+        return;
     }
-    pending_fit.0 = true;
+    let sx = ((w as f32 * split.frac) as u32).clamp(1, w.saturating_sub(1));
+    if let Ok(mut cam) = twod.get_single_mut() {
+        cam.viewport = Some(Viewport {
+            physical_position: UVec2::new(0, 0),
+            physical_size: UVec2::new(sx, h),
+            ..default()
+        });
+    }
+    if let Ok(mut cam) = threed.get_single_mut() {
+        cam.viewport = Some(Viewport {
+            physical_position: UVec2::new(sx, 0),
+            physical_size: UVec2::new(w - sx, h),
+            ..default()
+        });
+    }
+}
+
+/// Orbit input is live only when the cursor is over the 3D (right) viewport and not
+/// over egui — so dragging on the 2D side never orbits the cube.
+fn panorbit_gate(
+    windows: Query<&Window>,
+    split: Res<Split>,
+    mut threed: Query<&mut PanOrbitCamera, With<ThreeDCamera>>,
+    mut contexts: EguiContexts,
+) {
+    let over_egui = contexts.ctx_mut().wants_pointer_input();
+    let in_3d = windows
+        .get_single()
+        .ok()
+        .and_then(|w| w.cursor_position().map(|c| (c.x, w.width())))
+        .map(|(cx, ww)| cx >= ww * split.frac)
+        .unwrap_or(false);
+    if let Ok(mut pan) = threed.get_single_mut() {
+        pan.enabled = in_3d && !over_egui;
+    }
+}
+
+/// Run condition: skip `pointer_interaction` while the divider is being dragged.
+fn not_dragging_divider(dragging: Res<DividerDrag>) -> bool {
+    !dragging.0
+}
+
+/// Drag the 2D|3D divider: pressing within ~8px of the split line starts a drag that
+/// tracks the cursor (clamped 0.2–0.85). `pointer_interaction` skips while this is on.
+fn drag_divider(
+    mouse: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window>,
+    mut split: ResMut<Split>,
+    mut dragging: ResMut<DividerDrag>,
+    mut contexts: EguiContexts,
+) {
+    let over_egui = contexts.ctx_mut().wants_pointer_input();
+    let Some((cx, ww)) = windows
+        .get_single()
+        .ok()
+        .and_then(|w| w.cursor_position().map(|c| (c.x, w.width())))
+    else {
+        return;
+    };
+    if !mouse.pressed(MouseButton::Left) {
+        dragging.0 = false;
+    } else if mouse.just_pressed(MouseButton::Left)
+        && !over_egui
+        && (cx - ww * split.frac).abs() < 8.0
+    {
+        dragging.0 = true;
+    }
+    if dragging.0 {
+        split.frac = (cx / ww.max(1.0)).clamp(0.2, 0.85);
+    }
 }
 
 /// World-space AABB (min, max) over occupied cells, optionally one layer. None if
@@ -710,23 +771,21 @@ fn content_bounds(grid: &Grid, only_layer: Option<i32>) -> Option<(Vec3, Vec3)> 
     any.then_some((min, max))
 }
 
-/// Frame the camera on the current content (or the origin when empty). Edit:
-/// top-down ortho over the current layer. View: set the orbit focus + radius.
-/// Consumes a `PendingFit`. This framing IS the fix for the edit empty-screen case.
+/// Frame BOTH cameras on the current content (or the origin when empty): the 2D camera
+/// top-down ortho over the current layer, the 3D camera's orbit focus + radius over all
+/// content. Consumes a `PendingFit`. (Disjoint marker queries, no conflict.)
 fn apply_fit(
     mut pending: ResMut<PendingFit>,
     edit: Res<EditState>,
     grid: Res<GridRes>,
-    mut cam_q: Query<(&mut Transform, &mut Projection, &mut PanOrbitCamera), With<MainCamera>>,
+    mut twod: Query<(&mut Transform, &mut Projection), With<TwoDCamera>>,
+    mut threed: Query<&mut PanOrbitCamera, With<ThreeDCamera>>,
 ) {
     if !pending.0 {
         return;
     }
     pending.0 = false;
-    let Ok((mut tf, mut proj, mut pan)) = cam_q.get_single_mut() else {
-        return;
-    };
-    if edit.edit_mode {
+    if let Ok((mut tf, mut proj)) = twod.get_single_mut() {
         let plane_y = edit.layer as f32 * LAYER_PITCH;
         let (min, max) = content_bounds(&grid.0, Some(edit.layer))
             .unwrap_or((Vec3::new(-3.0, plane_y, -3.0), Vec3::new(3.0, plane_y, 3.0)));
@@ -734,15 +793,14 @@ fn apply_fit(
         let span = (max - min).max(Vec3::splat(2.0));
         *tf = Transform::from_xyz(center.x, plane_y + 100.0, center.z)
             .looking_at(Vec3::new(center.x, plane_y, center.z), Vec3::Z);
-        // World units shown vertically = content span + margin (FixedVertical is in
-        // world units, so this fits the layer regardless of window resolution).
         *proj = Projection::Orthographic(OrthographicProjection {
             scaling_mode: ScalingMode::FixedVertical {
                 viewport_height: (span.x.max(span.z) + 4.0).max(6.0),
             },
             ..OrthographicProjection::default_3d()
         });
-    } else {
+    }
+    if let Ok(mut pan) = threed.get_single_mut() {
         let (min, max) =
             content_bounds(&grid.0, None).unwrap_or((Vec3::splat(-3.0), Vec3::splat(3.0)));
         let center = (min + max) * 0.5;
@@ -751,26 +809,30 @@ fn apply_fit(
         pan.target_focus = center;
         pan.radius = Some(radius);
         pan.target_radius = radius;
-        // We set current == target, so panorbit's "did anything change?" guard would
-        // otherwise skip rewriting the transform — leaving the stale edit-camera
-        // transform on screen until the user drags. force_update makes it rewrite now.
-        pan.force_update = true;
+        pan.force_update = true; // current==target → force the rewrite now
     }
 }
 
-/// Edit-mode camera control: right-drag pans across the layer plane, scroll zooms
-/// the orthographic scale. (View mode is PanOrbitCamera's job.) Left is untouched so
-/// picking owns it. Skips frames where egui wants the pointer.
+/// 2D build-surface camera control: right-drag pans across the layer plane, scroll
+/// zooms the ortho scale. Active only when the cursor is over the 2D viewport and not
+/// over egui (the 3D side is PanOrbitCamera's). Left is untouched so picking owns it.
 fn edit_pan_zoom(
-    edit: Res<EditState>,
+    split: Res<Split>,
     mouse: Res<ButtonInput<MouseButton>>,
     mut motion: EventReader<MouseMotion>,
     mut wheel: EventReader<MouseWheel>,
     windows: Query<&Window>,
-    mut cam_q: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
+    mut cam_q: Query<(&mut Transform, &mut Projection), With<TwoDCamera>>,
     mut contexts: EguiContexts,
 ) {
-    if !edit.edit_mode || contexts.ctx_mut().wants_pointer_input() {
+    let over_egui = contexts.ctx_mut().wants_pointer_input();
+    let in_2d = windows
+        .get_single()
+        .ok()
+        .and_then(|w| w.cursor_position().map(|c| (c.x, w.width())))
+        .map(|(cx, ww)| cx < ww * split.frac)
+        .unwrap_or(false);
+    if over_egui || !in_2d {
         motion.clear();
         wheel.clear();
         return;
@@ -824,7 +886,8 @@ fn pointer_interaction(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window>,
-    cam_q: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    cam_q: Query<(&Camera, &GlobalTransform), With<TwoDCamera>>,
+    split: Res<Split>,
     mut edit: ResMut<EditState>,
     mut routing: ResMut<Routing>,
     mut rack: ResMut<Rack>,
@@ -838,28 +901,17 @@ fn pointer_interaction(
     mut contexts: EguiContexts,
 ) {
     let over_egui = contexts.ctx_mut().wants_pointer_input();
+    let sf = split.frac;
 
-    // Hover (drives draw_hover's rim hint): the neuron under the cursor, edit mode only.
-    edit.hover = if edit.edit_mode && !over_egui {
-        cursor_cell(&windows, &cam_q, edit.layer)
-            .filter(|&c| matches!(grid.0.get(c), CellContents::Neuron(_)))
-    } else {
+    // (Divider-drag frames are skipped via the `not_dragging_divider` run condition.)
+
+    // Hover (drives draw_hover's rim hint): the neuron under the cursor on the 2D side.
+    edit.hover = if over_egui {
         None
+    } else {
+        cursor_cell(&windows, &cam_q, edit.layer, sf)
+            .filter(|&c| matches!(grid.0.get(c), CellContents::Neuron(_)))
     };
-
-    if !edit.edit_mode {
-        if routing.fsm.is_routing() {
-            routing.fsm.cancel();
-        }
-        // Abandoning edit mode mid-move-redraw closes the unit cleanly (Undo still
-        // restores the whole pre-move circuit).
-        routing.redraw_queue.clear();
-        routing.suppress_record = false;
-        routing.context = RouteContext::Fresh;
-        pointer.press = None;
-        rack.armed = None;
-        return;
-    }
 
     // Move-redraw abandon: Esc clears the remaining guided-redraw queue. The move stays
     // ONE undo unit (Undo restores the whole pre-move circuit), so abandoning mid-queue
@@ -889,7 +941,7 @@ fn pointer_interaction(
             info!("[wire] cancel");
         }
         if mouse.just_pressed(MouseButton::Left) && !over_egui {
-            if let Some(cell) = cursor_cell(&windows, &cam_q, edit.layer) {
+            if let Some(cell) = cursor_cell(&windows, &cam_q, edit.layer, sf) {
                 let on_neuron = matches!(grid.0.get(cell), CellContents::Neuron(_));
                 let source = routing.fsm.chain()[0];
                 if on_neuron && cell != source {
@@ -962,7 +1014,7 @@ fn pointer_interaction(
 
     // ── 2. Idle: record a world press; dispatch on release (click vs drag) ──
     if mouse.just_pressed(MouseButton::Left) && !over_egui {
-        if let Some((cell, frac)) = cursor_cell_frac(&windows, &cam_q, edit.layer) {
+        if let Some((cell, frac)) = cursor_cell_frac(&windows, &cam_q, edit.layer, sf) {
             let screen = cursor_screen(&windows).unwrap_or(Vec2::ZERO);
             match grid.0.get(cell) {
                 CellContents::Neuron(_) => {
@@ -990,7 +1042,7 @@ fn pointer_interaction(
         return;
     }
     let press = pointer.press.take();
-    let release_cell = cursor_cell(&windows, &cam_q, edit.layer);
+    let release_cell = cursor_cell(&windows, &cam_q, edit.layer, sf);
     let release_screen = cursor_screen(&windows);
 
     // ── 2a. Rack swatch drop. egui captures the pointer for the whole swatch drag, so
@@ -1179,10 +1231,15 @@ fn cursor_screen(windows: &Query<&Window>) -> Option<Vec2> {
 /// `None` when there's no window/cursor/camera or the ray misses the plane.
 fn cursor_cell_frac(
     windows: &Query<&Window>,
-    cam_q: &Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    cam_q: &Query<(&Camera, &GlobalTransform), With<TwoDCamera>>,
     layer: i32,
+    split_frac: f32,
 ) -> Option<(CellCoord, Vec2)> {
-    let cursor = windows.get_single().ok().and_then(|w| w.cursor_position())?;
+    let window = windows.get_single().ok()?;
+    let cursor = window.cursor_position()?;
+    if cursor.x >= window.width() * split_frac {
+        return None; // cursor is over the 3D viewport, not the 2D build surface
+    }
     let (camera, cam_transform) = cam_q.get_single().ok()?;
     let ray = camera.viewport_to_world(cam_transform, cursor).ok()?;
     let plane_y = layer as f32 * LAYER_PITCH;
@@ -1204,10 +1261,11 @@ fn cursor_cell_frac(
 /// Cell under the cursor on the current layer (snap only; drops the fraction).
 fn cursor_cell(
     windows: &Query<&Window>,
-    cam_q: &Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    cam_q: &Query<(&Camera, &GlobalTransform), With<TwoDCamera>>,
     layer: i32,
+    split_frac: f32,
 ) -> Option<CellCoord> {
-    cursor_cell_frac(windows, cam_q, layer).map(|(c, _)| c)
+    cursor_cell_frac(windows, cam_q, layer, split_frac).map(|(c, _)| c)
 }
 
 /// Render the in-progress route: the committed chain (dim) + the live segment from the
@@ -1216,14 +1274,15 @@ fn cursor_cell(
 /// orientation for hysteresis), so this takes `ResMut<Routing>`. Edit mode only.
 fn draw_live_route(
     edit: Res<EditState>,
+    split: Res<Split>,
     mut routing: ResMut<Routing>,
     windows: Query<&Window>,
-    cam_q: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    cam_q: Query<(&Camera, &GlobalTransform), With<TwoDCamera>>,
     grid: Res<GridRes>,
     routes: Res<RoutesRes>,
     mut gizmos: Gizmos<WireGizmos>,
 ) {
-    if !edit.edit_mode || !routing.fsm.is_routing() {
+    if !routing.fsm.is_routing() {
         return;
     }
     // Committed chain (dim white) — clone first: live_segment borrows `routing` mutably.
@@ -1231,7 +1290,7 @@ fn draw_live_route(
     if chain.len() >= 2 {
         gizmos.linestrip(strut_polyline(&chain), Color::srgba(0.8, 0.8, 0.8, 0.6));
     }
-    let Some(cursor) = cursor_cell(&windows, &cam_q, edit.layer) else {
+    let Some(cursor) = cursor_cell(&windows, &cam_q, edit.layer, split.frac) else {
         return;
     };
     let seg = routing.fsm.live_segment(cursor, &grid.0, &routes.0);
@@ -1378,9 +1437,6 @@ fn draw_neuron_outlines(grid: Res<GridRes>, mut gizmos: Gizmos) {
 /// fixture). A fixed pin's rim is tinted blue to read "connectable, not movable"; free
 /// tissue is warm. Edit mode only.
 fn draw_hover(edit: Res<EditState>, fixed: Res<FixedPins>, mut gizmos: Gizmos) {
-    if !edit.edit_mode {
-        return;
-    }
     let Some(cell) = edit.hover else {
         return;
     };
@@ -1429,83 +1485,45 @@ fn cell_xy_bounds(grid: &Grid, only_layer: Option<i32>) -> Option<(i32, i32, i32
     b
 }
 
-/// Inclusive occupied layer range. None if empty.
-fn layer_bounds(grid: &Grid) -> Option<(i32, i32)> {
-    let mut b: Option<(i32, i32)> = None;
-    for (c, _) in grid.occupied_cells() {
-        b = Some(match b {
-            None => (c.layer, c.layer),
-            Some((lo, hi)) => (lo.min(c.layer), hi.max(c.layer)),
-        });
-    }
-    b
-}
-
-/// Draw the cell lattice BOUNDED to the circuit (+1 cell of padding), so it grows
-/// with the circuit instead of filling the screen. Edit mode: a clean 2D grid of the
-/// current layer with a bright boundary frame. View mode: transparent wireframe
-/// cells across the occupied layers (a bounded "rubik's cube"), current layer
-/// brighter.
+/// Draw the current-layer cell grid (+1 cell of padding) with a bright boundary frame,
+/// always — there's no view mode now. Both cameras render it: top-down it's the build
+/// grid; in the 3D cube it's a flat reference plane at the current layer.
 fn draw_lattice(mut gizmos: Gizmos, edit: Res<EditState>, grid: Res<GridRes>) {
     const PAD: i32 = 1;
     let h = CELL_PITCH * 0.5;
-    if edit.edit_mode {
-        let (minx, maxx, miny, maxy) = cell_xy_bounds(&grid.0, Some(edit.layer))
-            .map(|(a, b, c, d)| (a - PAD, b + PAD, c - PAD, d + PAD))
-            .unwrap_or((-4, 4, -4, 4));
-        let y = edit.layer as f32 * LAYER_PITCH;
-        let dim = Color::srgba(0.45, 0.45, 0.52, 0.5);
-        let frame = Color::srgba(0.70, 0.70, 0.80, 0.95);
-        for x in minx..=maxx {
-            for yy in miny..=maxy {
-                let c = CellCoord::new(edit.layer, x, yy).to_world();
-                gizmos.linestrip(
-                    [
-                        Vec3::new(c.x - h, y, c.z - h),
-                        Vec3::new(c.x + h, y, c.z - h),
-                        Vec3::new(c.x + h, y, c.z + h),
-                        Vec3::new(c.x - h, y, c.z + h),
-                        Vec3::new(c.x - h, y, c.z - h),
-                    ],
-                    dim,
-                );
-            }
-        }
-        let (x0, x1) = (minx as f32 * CELL_PITCH - h, maxx as f32 * CELL_PITCH + h);
-        let (z0, z1) = (miny as f32 * CELL_PITCH - h, maxy as f32 * CELL_PITCH + h);
-        gizmos.linestrip(
-            [
-                Vec3::new(x0, y, z0),
-                Vec3::new(x1, y, z0),
-                Vec3::new(x1, y, z1),
-                Vec3::new(x0, y, z1),
-                Vec3::new(x0, y, z0),
-            ],
-            frame,
-        );
-    } else {
-        let (minx, maxx, miny, maxy) = cell_xy_bounds(&grid.0, None)
-            .map(|(a, b, c, d)| (a - PAD, b + PAD, c - PAD, d + PAD))
-            .unwrap_or((-3, 3, -3, 3));
-        let (minl, maxl) = layer_bounds(&grid.0).unwrap_or((edit.layer, edit.layer));
-        for layer in minl..=maxl {
-            let color = if layer == edit.layer {
-                Color::srgba(0.55, 0.55, 0.62, 0.7)
-            } else {
-                Color::srgba(0.32, 0.32, 0.38, 0.3)
-            };
-            for x in minx..=maxx {
-                for yy in miny..=maxy {
-                    let center = CellCoord::new(layer, x, yy).to_world();
-                    gizmos.cuboid(
-                        Transform::from_translation(center)
-                            .with_scale(Vec3::new(CELL_PITCH, LAYER_PITCH, CELL_PITCH)),
-                        color,
-                    );
-                }
-            }
+    let (minx, maxx, miny, maxy) = cell_xy_bounds(&grid.0, Some(edit.layer))
+        .map(|(a, b, c, d)| (a - PAD, b + PAD, c - PAD, d + PAD))
+        .unwrap_or((-4, 4, -4, 4));
+    let y = edit.layer as f32 * LAYER_PITCH;
+    let dim = Color::srgba(0.45, 0.45, 0.52, 0.5);
+    let frame = Color::srgba(0.70, 0.70, 0.80, 0.95);
+    for x in minx..=maxx {
+        for yy in miny..=maxy {
+            let c = CellCoord::new(edit.layer, x, yy).to_world();
+            gizmos.linestrip(
+                [
+                    Vec3::new(c.x - h, y, c.z - h),
+                    Vec3::new(c.x + h, y, c.z - h),
+                    Vec3::new(c.x + h, y, c.z + h),
+                    Vec3::new(c.x - h, y, c.z + h),
+                    Vec3::new(c.x - h, y, c.z - h),
+                ],
+                dim,
+            );
         }
     }
+    let (x0, x1) = (minx as f32 * CELL_PITCH - h, maxx as f32 * CELL_PITCH + h);
+    let (z0, z1) = (miny as f32 * CELL_PITCH - h, maxy as f32 * CELL_PITCH + h);
+    gizmos.linestrip(
+        [
+            Vec3::new(x0, y, z0),
+            Vec3::new(x1, y, z0),
+            Vec3::new(x1, y, z1),
+            Vec3::new(x0, y, z1),
+            Vec3::new(x0, y, z0),
+        ],
+        frame,
+    );
 }
 
 // ── egui left panel ───────────────────────────────────────────────────────────
@@ -1575,7 +1593,6 @@ fn ui_left_panel(
 fn ui_top_bar(
     mut contexts: EguiContexts,
     mut sim: ResMut<Sim>,
-    mut edit: ResMut<EditState>,
     cost: Res<CostReadout>,
     over: Res<InputOverride>,
 ) {
@@ -1593,14 +1610,7 @@ fn ui_top_bar(
             ui.separator();
             ui.label(format!("tick {}", sim.state.tick));
             ui.separator();
-            let mut em = edit.edit_mode;
-            if ui.selectable_label(em, "Edit").clicked() {
-                em = true;
-            }
-            if ui.selectable_label(!em, "View").clicked() {
-                em = false;
-            }
-            edit.edit_mode = em;
+            ui.label("2D edit | 3D view");
             ui.separator();
             ui.label(format!(
                 "cost  vol {:.0} um3   memb {:.0} um2   static {:.0} pJ/s",
@@ -1904,18 +1914,31 @@ fn default_display_params(kind: NeuronKind) -> (f32, f32) {
 
 // ── Camera + light ────────────────────────────────────────────────────────────
 
-fn spawn_camera_and_light(mut commands: Commands) {
+fn spawn_cameras_and_light(mut commands: Commands) {
+    // 2D top-down orthographic build surface (left viewport, order 0). apply_fit sets
+    // the exact transform/scale on the first frame; layout_viewports sets the viewport.
     commands.spawn((
         Camera3d::default(),
+        Camera { order: 0, ..default() },
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::FixedVertical { viewport_height: 30.0 },
+            ..OrthographicProjection::default_3d()
+        }),
+        Transform::from_xyz(0.0, 100.0, 0.0).looking_at(Vec3::ZERO, Vec3::Z),
+        TwoDCamera,
+    ));
+    // 3D read-only orbit (right viewport, order 1). panorbit_gate enables its input only
+    // when the cursor is over the right viewport.
+    commands.spawn((
+        Camera3d::default(),
+        Camera { order: 1, ..default() },
         Transform::from_xyz(2.0, 12.0, 14.0).looking_at(Vec3::new(1.5, 0.0, 3.0), Vec3::Y),
-        // View-mode orbit/zoom/pan. Disabled in edit mode (see sync_edit_camera);
-        // initial focus/radius are refined by the startup auto-fit.
         PanOrbitCamera {
             focus: Vec3::new(1.5, 0.0, 3.0),
             radius: Some(22.0),
             ..default()
         },
-        MainCamera,
+        ThreeDCamera,
     ));
     commands.spawn((
         PointLight {
