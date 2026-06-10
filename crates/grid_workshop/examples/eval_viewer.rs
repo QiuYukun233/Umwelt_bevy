@@ -471,7 +471,7 @@ fn main() {
         // top-down ortho fit + pan/zoom own the camera. Each mode owns its camera;
         // no cross-mode save/restore (apply_fit re-frames on every mode change).
         .configure_sets(PostUpdate, PanOrbitCameraSystemSet.run_if(in_view_mode))
-        .add_systems(Startup, (build_scene, spawn_camera_and_light))
+        .add_systems(Startup, (build_scene, spawn_camera_and_light, configure_gizmos))
         // Camera: detect mode change → frame content → apply edit-mode pan/zoom.
         .add_systems(Update, (sync_edit_camera, apply_fit, edit_pan_zoom).chain())
         .add_systems(
@@ -550,6 +550,15 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
         static_pj_s: cost.total_static_pj_s,
     });
     commands.insert_resource(FixedPins(fixed_pins));
+}
+
+/// Thicken every gizmo line so wires (and the lattice) read clearly — 1px lines were
+/// the other half of the "wire invisible" problem (the color fix alone left them too
+/// thin). Global config: `gizmos.linestrip` has no per-call width. The dim lattice
+/// tolerates the extra weight fine.
+fn configure_gizmos(mut store: ResMut<GizmoConfigStore>) {
+    let (config, _) = store.config_mut::<DefaultGizmoConfigGroup>();
+    config.line_width = 3.5;
 }
 
 fn refresh_cost(grid: &grid_workshop::Grid, routes: &grid_workshop::Routes, cost: &mut CostReadout) {
