@@ -1252,10 +1252,18 @@ fn draw_struts(routes: Res<RoutesRes>, grid: Res<GridRes>, mut gizmos: Gizmos) {
         if cells.len() < 2 {
             continue;
         }
-        let color = match grid.0.get(edge.tree.root()) {
+        let base = match grid.0.get(edge.tree.root()) {
             CellContents::Neuron(k) => kind_color_bevy(k),
-            _ => Color::srgb(0.7, 0.7, 0.7),
+            _ => Color::srgb(0.8, 0.8, 0.85),
         };
+        // Lighten toward white so a committed edge reads on the dark background — as
+        // vivid as the live preview, which the mid-tone kind-colors at 1px were not
+        // (the placement was fine; only this color was too dim). Keeps the source-kind
+        // hue for identity, forces full alpha. (Per-linestrip width isn't in the gizmo
+        // API; line_width is a global GizmoConfig, left unchanged.)
+        let s = base.to_srgba();
+        let lift = |c: f32| c + (1.0 - c) * 0.55;
+        let color = Color::srgb(lift(s.red), lift(s.green), lift(s.blue));
         let mut pts: Vec<Vec3> = Vec::with_capacity(cells.len() + 2);
         pts.push(cells[0].to_world()); // stub from source center
         for c in cells {
