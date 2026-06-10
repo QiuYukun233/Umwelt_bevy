@@ -69,6 +69,11 @@ enum Tool {
     Delete,
     Replace,
     Move,
+    /// Hand-draw wiring via the ROUTING FSM (§3, Phase C). Coexists with the legacy
+    /// Connect/Move tools until Phase D removes the whole `Tool` enum for modeless
+    /// dispatch. `routing_interaction` owns clicks while this tool is active;
+    /// `handle_edit_click` no-ops (`Tool::Draw => {}`).
+    Draw,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +105,57 @@ impl Default for EditState {
             selected: None,
         }
     }
+}
+
+// ── Routing resource (§3 ROUTING FSM driver state) ─────────────────────────────
+
+/// Live hand-draw routing state: the pure `RoutingFsm` plus the seams Phase D needs.
+/// In Phase C `context` is always `Fresh`, `suppress_record` is always false, and
+/// `redraw_queue` is empty — they exist so D3's move=relocate+hand-redraw can preserve
+/// the original edge params (fix ①) and commit the whole move as one undo unit (fix ③)
+/// without reshaping this resource later.
+#[derive(Resource, Default)]
+struct Routing {
+    fsm: grid_workshop::build_ui::routing_fsm::RoutingFsm,
+    context: RouteContext, // Fresh in C; D3 sets MoveRedraw per queued edge (fix ①)
+    #[allow(dead_code)] // consumed by D3 compound-undo (fix ③)
+    suppress_record: bool,
+    #[allow(dead_code)] // filled by D3 move-redraw queue (fix ①/③)
+    redraw_queue: Vec<RedrawItem>,
+}
+
+/// What params a finished route adopts. `Fresh` = a brand-new edge (FSM defaults);
+/// `MoveRedraw` = redrawing a relocated edge, carrying its ORIGINAL params so a moved
+/// plastic/weighted/mod edge is not silently degraded to a default edge (fix ①, §4.2).
+#[derive(Default)]
+enum RouteContext {
+    #[default]
+    Fresh,
+    #[allow(dead_code)] // set by D3
+    MoveRedraw(EdgeParams),
+}
+
+/// Mirrors `place_edge`'s tail args so a route can be committed with non-default params.
+#[derive(Clone)]
+struct EdgeParams {
+    d: f32,
+    weight: f32,
+    plastic: bool,
+    mod_source: Option<PathEndpoint>,
+}
+
+impl EdgeParams {
+    fn fresh() -> Self {
+        Self { d: 1.0, weight: 1.0, plastic: false, mod_source: None }
+    }
+}
+
+/// One edge the player must hand-redraw after a move (D3 fills the queue).
+#[allow(dead_code)] // consumed by D3
+struct RedrawItem {
+    from: CellCoord,
+    to: CellCoord,
+    params: EdgeParams,
 }
 
 // ── Cost readout resource ─────────────────────────────────────────────────────
@@ -349,6 +405,7 @@ fn main() {
         .add_plugins(PanOrbitCameraPlugin)
         .add_plugins((GridPlugin, GridRenderPlugin, RoutesPlugin))
         .init_resource::<EditState>()
+        .init_resource::<Routing>()
         .init_resource::<CostReadout>()
         .init_resource::<History>()
         .init_resource::<PendingFit>()
@@ -363,11 +420,24 @@ fn main() {
         .add_systems(Update, (sync_edit_camera, apply_fit, edit_pan_zoom).chain())
         .add_systems(
             Update,
-            (handle_keys, handle_edit_click, advance_sim, color_by_activation).chain(),
+            (
+                handle_keys,
+                handle_edit_click,
+                routing_interaction,
+                advance_sim,
+                color_by_activation,
+            )
+                .chain(),
         )
         .add_systems(
             Update,
-            (draw_lattice, draw_neuron_outlines, draw_struts, draw_connect_source),
+            (
+                draw_lattice,
+                draw_neuron_outlines,
+                draw_struts,
+                draw_connect_source,
+                draw_live_route,
+            ),
         )
         // egui panels run before the world pick AND before edit_pan_zoom, so the
         // pointer-over-panel gate (`wants_pointer_input`) reads fresh state.
@@ -400,7 +470,8 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
     let cost = routes.0.organ_static(&grid.0);
     info!(
         "eval_viewer ready. Keys: Space play/pause | S step | R reset | Tab edit | F fit.\n\
-         Edit tools: E/P/C/X/K/M (Select/Place/Connect/Delete/Replace/Move) | 1-5 kind | [ ] layer.\n\
+         Edit tools: E/P/D/C/X/K/M (Select/Place/Draw/Connect/Delete/Replace/Move) | 1-5 kind | [ ] layer.\n\
+         Draw (§3): click a pin to grab, click empties to drop anchors, R flip, Backspace retract, Esc cancel, click a target pin to finish.\n\
          View mouse: left-drag orbit, right-drag pan, scroll zoom. Edit mouse: right-drag pan, scroll zoom.\n\
          egui bar: Save/Load (rough json) · Undo/Redo · Fit.\n\
          COST volume={:.0} um3  membrane={:.0} um2  static={:.0} pJ/s",
@@ -433,6 +504,7 @@ fn handle_keys(
     mut sim: ResMut<Sim>,
     mut edit: ResMut<EditState>,
     mut pending_fit: ResMut<PendingFit>,
+    routing: Res<Routing>,
 ) {
     // --- Tab: toggle edit mode; camera swap is handled by sync_edit_camera ---
     if keys.just_pressed(KeyCode::Tab) {
@@ -459,7 +531,9 @@ fn handle_keys(
         sim.step();
         info!("[S] step -> tick {}", sim.state.tick);
     }
-    if keys.just_pressed(KeyCode::KeyR) {
+    // R resets the sim ONLY when not mid-draw; during a routing chain R is the elbow
+    // flip (owned by routing_interaction). (Phase E finalizes reset → button-only.)
+    if keys.just_pressed(KeyCode::KeyR) && !routing.fsm.is_routing() {
         sim.reset();
         info!("[R] reset -> tick {}", sim.state.tick);
     }
@@ -492,6 +566,12 @@ fn handle_keys(
         edit.connect_from = None;
         edit.move_from = None;
         info!("[E] tool = Select");
+    }
+    if keys.just_pressed(KeyCode::KeyD) {
+        edit.tool = Tool::Draw;
+        edit.connect_from = None;
+        edit.move_from = None;
+        info!("[D] tool = Draw (hand-draw wiring, §3)");
     }
 
     // --- Kind selection ---
@@ -718,38 +798,10 @@ fn handle_edit_click(
         return; // egui consumed this click
     }
 
-    // Get cursor position
-    let cursor = match windows.get_single().ok().and_then(|w| w.cursor_position()) {
-        Some(c) => c,
-        None => return,
-    };
-
-    // Get camera
-    let Ok((camera, cam_transform)) = cam_q.get_single() else {
+    // Raycast cursor → current-layer cell (shared with routing_interaction).
+    let Some(cell) = cursor_cell(&windows, &cam_q, edit.layer) else {
         return;
     };
-
-    // Ray from camera through cursor
-    let Ok(ray) = camera.viewport_to_world(cam_transform, cursor) else {
-        return;
-    };
-
-    // Intersect ray with horizontal plane at current layer
-    let plane_y = edit.layer as f32 * LAYER_PITCH;
-    let dir = *ray.direction;
-    if dir.y.abs() < 1e-6 {
-        return;
-    }
-    let t = (plane_y - ray.origin.y) / dir.y;
-    if t < 0.0 {
-        return;
-    }
-    let p = ray.origin + dir * t;
-
-    // Snap to cell
-    let cx = (p.x / CELL_PITCH).round() as i32;
-    let cy = (p.z / CELL_PITCH).round() as i32;
-    let cell = CellCoord::new(edit.layer, cx, cy);
 
     let contents = grid.0.get(cell);
 
@@ -956,7 +1008,201 @@ fn handle_edit_click(
                 refresh_cost(&grid.0, &routes.0, &mut cost);
             }
         },
+
+        // Hand-draw wiring is driven by `routing_interaction` (it owns the click);
+        // this handler must not also act on the same press.
+        Tool::Draw => {}
     }
+}
+
+/// Raycast the cursor onto the current edit layer's plane and snap to a cell. Shared
+/// by `handle_edit_click`, `routing_interaction`, and `draw_live_route` so all three
+/// agree on which cell the pointer is over. `None` when there's no window/cursor/camera
+/// or the ray misses the plane.
+fn cursor_cell(
+    windows: &Query<&Window>,
+    cam_q: &Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    layer: i32,
+) -> Option<CellCoord> {
+    let cursor = windows.get_single().ok().and_then(|w| w.cursor_position())?;
+    let (camera, cam_transform) = cam_q.get_single().ok()?;
+    let ray = camera.viewport_to_world(cam_transform, cursor).ok()?;
+    let plane_y = layer as f32 * LAYER_PITCH;
+    let dir = *ray.direction;
+    if dir.y.abs() < 1e-6 {
+        return None;
+    }
+    let t = (plane_y - ray.origin.y) / dir.y;
+    if t < 0.0 {
+        return None;
+    }
+    let p = ray.origin + dir * t;
+    let cx = (p.x / CELL_PITCH).round() as i32;
+    let cy = (p.z / CELL_PITCH).round() as i32;
+    Some(CellCoord::new(layer, cx, cy))
+}
+
+// ── Hand-draw routing driver (§3, Phase C4) ───────────────────────────────────
+
+/// Drive the ROUTING FSM from pointer + keys while the `Draw` tool is active. This is
+/// the thin Bevy glue over `build_ui::routing_fsm` — all wiring logic lives there.
+///
+/// - Press on a neuron (idle) → `grab` (chain starts at that pin/neuron).
+/// - Click an empty cell (routing) → `commit_anchor` (drop an elbow anchor).
+/// - Click a *different* neuron (routing) → `finish` → `place_edge` with params from
+///   `routing.context` (`Fresh` ⇒ defaults; `MoveRedraw` ⇒ original params, fix ①).
+/// - `R` flip elbow · `Backspace` retract last anchor · `Esc` cancel (while routing).
+///
+/// `history.record` runs before a committed edge unless `routing.suppress_record`
+/// (fix ③ seam, always false in Phase C). The legacy Connect/Move tools stay until
+/// Phase D; `handle_edit_click` no-ops on `Tool::Draw`, so there's no double-fire.
+#[allow(clippy::too_many_arguments)]
+fn routing_interaction(
+    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window>,
+    cam_q: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    edit: Res<EditState>,
+    mut routing: ResMut<Routing>,
+    mut grid: ResMut<GridRes>,
+    mut routes: ResMut<RoutesRes>,
+    mut sim: ResMut<Sim>,
+    mut cost: ResMut<CostReadout>,
+    mut history: ResMut<History>,
+    mut contexts: EguiContexts,
+) {
+    // Leaving the Draw tool (or edit mode) mid-chain abandons the in-progress route.
+    if !edit.edit_mode || edit.tool != Tool::Draw {
+        if routing.fsm.is_routing() {
+            routing.fsm.cancel();
+        }
+        return;
+    }
+
+    // Keys act only while a chain is in progress (so R stays sim-reset otherwise).
+    if routing.fsm.is_routing() {
+        if keys.just_pressed(KeyCode::KeyR) {
+            routing.fsm.flip();
+            info!("[Draw] flip elbow");
+        }
+        if keys.just_pressed(KeyCode::Backspace) {
+            routing.fsm.backspace();
+            info!("[Draw] backspace");
+        }
+        if keys.just_pressed(KeyCode::Escape) {
+            routing.fsm.cancel();
+            info!("[Draw] cancel");
+        }
+    }
+
+    if !mouse.just_pressed(MouseButton::Left) {
+        return;
+    }
+    if contexts.ctx_mut().wants_pointer_input() {
+        return; // egui consumed this click
+    }
+    let Some(cell) = cursor_cell(&windows, &cam_q, edit.layer) else {
+        return;
+    };
+    let on_neuron = matches!(grid.0.get(cell), CellContents::Neuron(_));
+
+    if !routing.fsm.is_routing() {
+        // Idle: grab a route from a neuron/pin (any cell with a neuron).
+        if on_neuron {
+            routing.fsm.grab(cell);
+            info!("[Draw] grab from {:?}", cell);
+        } else {
+            warn!("[Draw] {:?} is not a neuron — click a pin to start", cell);
+        }
+        return;
+    }
+
+    // Routing: a different neuron finishes; an empty cell drops an anchor.
+    let source = routing.fsm.chain()[0];
+    if on_neuron && cell != source {
+        // Snapshot the params BEFORE the mutable finish() borrow.
+        let params = match &routing.context {
+            RouteContext::Fresh => EdgeParams::fresh(),
+            RouteContext::MoveRedraw(p) => p.clone(),
+        };
+        let suppress = routing.suppress_record;
+        match routing.fsm.finish(cell, &grid.0, &routes.0) {
+            Some(path) => match PathTree::from_path(path) {
+                Ok(tree) => {
+                    if !suppress {
+                        history.record(&grid.0, &routes.0);
+                    }
+                    let ok = {
+                        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                        ops.place_edge(tree, params.d, params.weight, params.plastic, params.mod_source)
+                    };
+                    match ok {
+                        Ok(_) => {
+                            info!("[Draw] edge {:?} → {:?} placed", source, cell);
+                            sim.recompile(&grid.0, &routes.0);
+                            refresh_cost(&grid.0, &routes.0, &mut cost);
+                        }
+                        Err(e) => warn!("[Draw] place_edge error: {:?}", e),
+                    }
+                }
+                Err(e) => warn!("[Draw] bad path: {:?}", e),
+            },
+            None => warn!("[Draw] blocked finish to {:?} — still routing", cell),
+        }
+    } else if on_neuron {
+        warn!("[Draw] clicked the source pin — pick a different target or Esc");
+    } else if !routing.fsm.commit_anchor(cell, &grid.0, &routes.0) {
+        warn!("[Draw] anchor at {:?} is blocked", cell);
+    }
+}
+
+/// Render the in-progress route: the committed chain (dim) + the live segment from the
+/// last anchor to the cursor, WHITE if clear / RED if blocked (§3④, a visible refusal,
+/// not a silent no-op). `live_segment` is `&mut self` (it caches the resolved elbow
+/// orientation for hysteresis), so this takes `ResMut<Routing>`. Draw tool + edit only.
+fn draw_live_route(
+    edit: Res<EditState>,
+    mut routing: ResMut<Routing>,
+    windows: Query<&Window>,
+    cam_q: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    grid: Res<GridRes>,
+    routes: Res<RoutesRes>,
+    mut gizmos: Gizmos,
+) {
+    if !edit.edit_mode || edit.tool != Tool::Draw || !routing.fsm.is_routing() {
+        return;
+    }
+    // Committed chain (dim white) — clone first: live_segment borrows `routing` mutably.
+    let chain: Vec<CellCoord> = routing.fsm.chain().to_vec();
+    if chain.len() >= 2 {
+        gizmos.linestrip(strut_polyline(&chain), Color::srgba(0.8, 0.8, 0.8, 0.6));
+    }
+    let Some(cursor) = cursor_cell(&windows, &cam_q, edit.layer) else {
+        return;
+    };
+    let seg = routing.fsm.live_segment(cursor, &grid.0, &routes.0);
+    if seg.cells.len() < 2 {
+        return;
+    }
+    let color = if seg.blocked {
+        Color::srgb(1.0, 0.3, 0.3) // blocked → red
+    } else {
+        Color::srgb(1.0, 1.0, 1.0) // clear → white
+    };
+    gizmos.linestrip(strut_polyline(&seg.cells), color);
+}
+
+/// A cell path lifted to a strut polyline: stub from the first cell's center onto the
+/// strut lattice, ride the min-corners, stub back to the last cell's center. Same look
+/// as `draw_struts` (NOT center-to-center).
+fn strut_polyline(cells: &[CellCoord]) -> Vec<Vec3> {
+    let mut pts: Vec<Vec3> = Vec::with_capacity(cells.len() + 2);
+    pts.push(cells[0].to_world());
+    for c in cells {
+        pts.push(cell_min_corner(*c));
+    }
+    pts.push(cells[cells.len() - 1].to_world());
+    pts
 }
 
 // ── Sim tick ──────────────────────────────────────────────────────────────────
@@ -1172,6 +1418,7 @@ fn ui_left_panel(mut contexts: EguiContexts, mut edit: ResMut<EditState>) {
         for (tool, label) in [
             (Tool::Select, "Select"),
             (Tool::Place, "Place"),
+            (Tool::Draw, "Draw (§3)"),
             (Tool::Connect, "Connect"),
             (Tool::Delete, "Delete"),
             (Tool::Move, "Move"),
