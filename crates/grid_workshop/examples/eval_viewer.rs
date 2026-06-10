@@ -29,9 +29,11 @@ use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin, PanOrbitCameraSystemSet};
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
+use grid_workshop::build_ui::hit_region::{hit_region, HitRegion, DEFAULT_INNER_FRAC};
+use grid_workshop::build_ui::kind_policy::{swap_action, SwapAction};
 use grid_workshop::{
-    route, CellContents, CellCoord, EdgeId, EdgeOps, Grid, GridPlugin, GridRes,
-    NeuronKind, PathEndpoint, PathTree, Routes, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
+    CellContents, CellCoord, EdgeId, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathEndpoint,
+    PathTree, Routes, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,35 +64,21 @@ impl Sim {
 // ── Edit state ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tool {
-    Select,
-    Place,
-    Connect,
-    Delete,
-    Replace,
-    Move,
-    /// Hand-draw wiring via the ROUTING FSM (§3, Phase C). Coexists with the legacy
-    /// Connect/Move tools until Phase D removes the whole `Tool` enum for modeless
-    /// dispatch. `routing_interaction` owns clicks while this tool is active;
-    /// `handle_edit_click` no-ops (`Tool::Draw => {}`).
-    Draw,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Selection {
     Neuron(CellCoord),
     Edge(EdgeId),
 }
 
+/// Modeless edit state (§2: no `Tool` enum — every op is decided by press-target ×
+/// gesture in `pointer_interaction`). `place_kind` is the active rack swatch;
+/// `hover` is the neuron the cursor is over (for the §8-A rim hover hint).
 #[derive(Resource)]
 struct EditState {
     edit_mode: bool,
     layer: i32,
-    tool: Tool,
     place_kind: NeuronKind,
-    connect_from: Option<CellCoord>,
-    move_from: Option<CellCoord>,
     selected: Option<Selection>,
+    hover: Option<CellCoord>,
 }
 
 impl Default for EditState {
@@ -98,14 +86,47 @@ impl Default for EditState {
         Self {
             edit_mode: false,
             layer: 0,
-            tool: Tool::Select,
-            place_kind: NeuronKind::SensorOn,
-            connect_from: None,
-            move_from: None,
+            place_kind: NeuronKind::InterExc, // rack holds free tissue only (exc/inh/mod)
             selected: None,
+            hover: None,
         }
     }
 }
+
+// ── Modeless pointer state (§2) ───────────────────────────────────────────────
+
+/// A picked-up rack swatch (drag in progress) + the trash slot's screen rect, so a
+/// world drop can place/swap and a drop on trash can delete. egui captures the pointer
+/// for the whole swatch drag, so the drop is resolved on mouse-release (not via the
+/// `wants_pointer_input` gate, which stays true during the capture).
+#[derive(Resource, Default)]
+struct Rack {
+    armed: Option<NeuronKind>,
+    trash_rect: Option<egui::Rect>,
+}
+
+/// Left-press bookkeeping for click-vs-drag disambiguation on a neuron body / wire /
+/// empty cell. (Rim presses start a wire immediately and don't record here.)
+#[derive(Resource, Default)]
+struct Pointer {
+    press: Option<Press>,
+}
+
+#[derive(Clone, Copy)]
+struct Press {
+    screen: Vec2,
+    target: PressTarget,
+}
+
+#[derive(Clone, Copy)]
+enum PressTarget {
+    Body(CellCoord),
+    Edge(EdgeId),
+    Empty,
+}
+
+/// Click-vs-drag screen-distance threshold (logical px).
+const DRAG_PX: f32 = 6.0;
 
 // ── Routing resource (§3 ROUTING FSM driver state) ─────────────────────────────
 
@@ -406,6 +427,8 @@ fn main() {
         .add_plugins((GridPlugin, GridRenderPlugin, RoutesPlugin))
         .init_resource::<EditState>()
         .init_resource::<Routing>()
+        .init_resource::<Rack>()
+        .init_resource::<Pointer>()
         .init_resource::<CostReadout>()
         .init_resource::<History>()
         .init_resource::<PendingFit>()
@@ -422,8 +445,7 @@ fn main() {
             Update,
             (
                 handle_keys,
-                handle_edit_click,
-                routing_interaction,
+                pointer_interaction,
                 advance_sim,
                 color_by_activation,
             )
@@ -435,7 +457,7 @@ fn main() {
                 draw_lattice,
                 draw_neuron_outlines,
                 draw_struts,
-                draw_connect_source,
+                draw_hover,
                 draw_live_route,
             ),
         )
@@ -444,7 +466,7 @@ fn main() {
         .add_systems(
             Update,
             (ui_top_bar, ui_file_bar, ui_left_panel, ui_inspector)
-                .before(handle_edit_click)
+                .before(pointer_interaction)
                 .before(edit_pan_zoom),
         )
         .run();
@@ -455,9 +477,6 @@ fn main() {
 /// Coords occupied by fixed I/O pins — front-end consults this to make pins
 /// non-deletable / non-movable / reject-drop (§4.2.2). Populated by `build_scene`.
 #[derive(Resource)]
-// `.0` is consumed by the Phase D modeless dispatch + fixed-pin guards; remove this
-// allow when that lands.
-#[allow(dead_code)]
 struct FixedPins(grid_workshop::build_ui::fixture::FixedPinSet);
 
 fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: ResMut<RoutesRes>) {
@@ -469,9 +488,9 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
     let state = EvalState::new(&topo);
     let cost = routes.0.organ_static(&grid.0);
     info!(
-        "eval_viewer ready. Keys: Space play/pause | S step | R reset | Tab edit | F fit.\n\
-         Edit tools: E/P/D/C/X/K/M (Select/Place/Draw/Connect/Delete/Replace/Move) | 1-5 kind | [ ] layer.\n\
-         Draw (§3): click a pin to grab, click empties to drop anchors, R flip, Backspace retract, Esc cancel, click a target pin to finish.\n\
+        "eval_viewer ready (MODELESS §2). Keys: Space play/pause | S step | Tab edit | F fit | [ ] layer | 1/2/3 swatch.\n\
+         Edit (no tools): neuron RIM press = start a wire (click-chain: click empties to anchor, R flip, Backspace retract, Esc cancel, click a target neuron/pin to finish).\n\
+         Neuron BODY: click = select, drag = move. Drag a rack swatch onto the grid = place / swap; drop a neuron on trash = delete.\n\
          View mouse: left-drag orbit, right-drag pan, scroll zoom. Edit mouse: right-drag pan, scroll zoom.\n\
          egui bar: Save/Load (rough json) · Undo/Redo · Fit.\n\
          COST volume={:.0} um3  membrane={:.0} um2  static={:.0} pJ/s",
@@ -512,11 +531,7 @@ fn handle_keys(
         info!("[Tab] edit_mode = {}", edit.edit_mode);
     }
 
-    // --- Esc: cancel any pending Connect/Move source (Space is Play/Pause) ---
-    if keys.just_pressed(KeyCode::Escape) {
-        edit.connect_from = None;
-        edit.move_from = None;
-    }
+    // (Esc is handled in pointer_interaction: cancel a wire chain, else deselect.)
 
     // --- Sim controls (work in both modes) ---
     if keys.just_pressed(KeyCode::Space) {
@@ -538,62 +553,18 @@ fn handle_keys(
         info!("[R] reset -> tick {}", sim.state.tick);
     }
 
-    // --- Tool selection (edit-mode convenience; active in both so you can pre-select) ---
-    if keys.just_pressed(KeyCode::KeyP) {
-        edit.tool = Tool::Place;
-        info!("[P] tool = Place");
-    }
-    if keys.just_pressed(KeyCode::KeyC) {
-        edit.tool = Tool::Connect;
-        edit.connect_from = None;
-        info!("[C] tool = Connect (from cleared)");
-    }
-    if keys.just_pressed(KeyCode::KeyX) {
-        edit.tool = Tool::Delete;
-        info!("[X] tool = Delete");
-    }
-    if keys.just_pressed(KeyCode::KeyK) {
-        edit.tool = Tool::Replace;
-        info!("[K] tool = Replace");
-    }
-    if keys.just_pressed(KeyCode::KeyM) {
-        edit.tool = Tool::Move;
-        edit.move_from = None;
-        info!("[M] tool = Move (from cleared)");
-    }
-    if keys.just_pressed(KeyCode::KeyE) {
-        edit.tool = Tool::Select;
-        edit.connect_from = None;
-        edit.move_from = None;
-        info!("[E] tool = Select");
-    }
-    if keys.just_pressed(KeyCode::KeyD) {
-        edit.tool = Tool::Draw;
-        edit.connect_from = None;
-        edit.move_from = None;
-        info!("[D] tool = Draw (hand-draw wiring, §3)");
-    }
-
-    // --- Kind selection ---
+    // --- Rack swatch quick-pick (free tissue only; §5.1 keymap 1–3) ---
     if keys.just_pressed(KeyCode::Digit1) {
-        edit.place_kind = NeuronKind::SensorOn;
-        info!("[1] kind = SensorOn");
+        edit.place_kind = NeuronKind::InterExc;
+        info!("[1] swatch = inter+ (InterExc)");
     }
     if keys.just_pressed(KeyCode::Digit2) {
-        edit.place_kind = NeuronKind::InterExc;
-        info!("[2] kind = InterExc");
+        edit.place_kind = NeuronKind::InterInh;
+        info!("[2] swatch = inter- (InterInh)");
     }
     if keys.just_pressed(KeyCode::Digit3) {
-        edit.place_kind = NeuronKind::InterInh;
-        info!("[3] kind = InterInh");
-    }
-    if keys.just_pressed(KeyCode::Digit4) {
         edit.place_kind = NeuronKind::Modulator;
-        info!("[4] kind = Modulator");
-    }
-    if keys.just_pressed(KeyCode::Digit5) {
-        edit.place_kind = NeuronKind::Motor;
-        info!("[5] kind = Motor");
+        info!("[3] swatch = mod (Modulator)");
     }
 
     if keys.just_pressed(KeyCode::BracketRight) {
@@ -773,257 +744,266 @@ fn edit_pan_zoom(
     }
 }
 
-// ── Edit click handling ───────────────────────────────────────────────────────
+// ── Modeless pointer dispatch (§2: press-target × gesture) ─────────────────────
 
+/// The single modeless interaction system (§2). No tools: what happens is decided by
+/// WHERE the press landed (neuron rim vs body, wire, empty, rack swatch) × the GESTURE
+/// (click vs drag). Subsumes the old per-tool handler and the Phase-C routing driver.
+///
+/// - neuron RIM press → start a wire (ROUTING grab, §3 click-chain; §8-A hitbox A).
+/// - neuron BODY click → select · BODY drag → move (relocate+redraw is D3; here gated+logged).
+/// - wire click → select edge · empty click → deselect.
+/// - rack swatch drag → drop: place on empty / `swap_action` in place / reject on a pin.
+/// - drop on the trash slot → delete (cascades). While a wire is in progress, clicks
+///   drive the chain and everything else is inert (§3).
 #[allow(clippy::too_many_arguments)]
-fn handle_edit_click(
+fn pointer_interaction(
     mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window>,
     cam_q: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    mut edit: ResMut<EditState>,
+    mut routing: ResMut<Routing>,
+    mut rack: ResMut<Rack>,
+    mut pointer: ResMut<Pointer>,
     mut grid: ResMut<GridRes>,
     mut routes: ResMut<RoutesRes>,
     mut sim: ResMut<Sim>,
-    mut edit: ResMut<EditState>,
     mut cost: ResMut<CostReadout>,
     mut history: ResMut<History>,
+    fixed: Res<FixedPins>,
     mut contexts: EguiContexts,
 ) {
-    if !edit.edit_mode {
-        return;
-    }
-    if !mouse.just_pressed(MouseButton::Left) {
-        return;
-    }
-    if contexts.ctx_mut().wants_pointer_input() {
-        return; // egui consumed this click
-    }
+    let over_egui = contexts.ctx_mut().wants_pointer_input();
 
-    // Raycast cursor → current-layer cell (shared with routing_interaction).
-    let Some(cell) = cursor_cell(&windows, &cam_q, edit.layer) else {
-        return;
+    // Hover (drives draw_hover's rim hint): the neuron under the cursor, edit mode only.
+    edit.hover = if edit.edit_mode && !over_egui {
+        cursor_cell(&windows, &cam_q, edit.layer)
+            .filter(|&c| matches!(grid.0.get(c), CellContents::Neuron(_)))
+    } else {
+        None
     };
 
-    let contents = grid.0.get(cell);
-
-    match edit.tool {
-        Tool::Select => {
-            edit.selected = match contents {
-                CellContents::Neuron(_) => Some(Selection::Neuron(cell)),
-                _ => routes.0.edge_at_wire_cell(cell).map(Selection::Edge),
-            };
-            info!("[Select] {:?}", edit.selected);
+    if !edit.edit_mode {
+        if routing.fsm.is_routing() {
+            routing.fsm.cancel();
         }
+        pointer.press = None;
+        rack.armed = None;
+        return;
+    }
 
-        Tool::Place => {
-            if contents == CellContents::Empty {
-                history.record(&grid.0, &routes.0);
-                let ok = {
-                    let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                    ops.place_neuron(cell, edit.place_kind)
-                };
-                match ok {
-                    Ok(_) => {
-                        info!("[Place] placed {:?} @ {:?}", edit.place_kind, cell);
-                        sim.recompile(&grid.0, &routes.0);
-                        refresh_cost(&grid.0, &routes.0, &mut cost);
+    // ── 1. Wire in progress: clicks drive the chain (§3 click-chain) ──
+    if routing.fsm.is_routing() {
+        if keys.just_pressed(KeyCode::KeyR) {
+            routing.fsm.flip();
+            info!("[wire] flip elbow");
+        }
+        if keys.just_pressed(KeyCode::Backspace) {
+            routing.fsm.backspace();
+            info!("[wire] backspace");
+        }
+        if keys.just_pressed(KeyCode::Escape) {
+            routing.fsm.cancel();
+            info!("[wire] cancel");
+        }
+        if mouse.just_pressed(MouseButton::Left) && !over_egui {
+            if let Some(cell) = cursor_cell(&windows, &cam_q, edit.layer) {
+                let on_neuron = matches!(grid.0.get(cell), CellContents::Neuron(_));
+                let source = routing.fsm.chain()[0];
+                if on_neuron && cell != source {
+                    // Snapshot params BEFORE the mutable finish() borrow (fix ① seam).
+                    let params = match &routing.context {
+                        RouteContext::Fresh => EdgeParams::fresh(),
+                        RouteContext::MoveRedraw(p) => p.clone(),
+                    };
+                    let suppress = routing.suppress_record;
+                    match routing.fsm.finish(cell, &grid.0, &routes.0) {
+                        Some(path) => match PathTree::from_path(path) {
+                            Ok(tree) => {
+                                if !suppress {
+                                    history.record(&grid.0, &routes.0);
+                                }
+                                let ok = {
+                                    let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                                    ops.place_edge(
+                                        tree,
+                                        params.d,
+                                        params.weight,
+                                        params.plastic,
+                                        params.mod_source,
+                                    )
+                                };
+                                match ok {
+                                    Ok(_) => {
+                                        info!("[wire] edge {:?} → {:?} placed", source, cell);
+                                        sim.recompile(&grid.0, &routes.0);
+                                        refresh_cost(&grid.0, &routes.0, &mut cost);
+                                    }
+                                    Err(e) => warn!("[wire] place_edge error: {:?}", e),
+                                }
+                            }
+                            Err(e) => warn!("[wire] bad path: {:?}", e),
+                        },
+                        None => warn!("[wire] blocked finish to {:?} — still routing", cell),
                     }
-                    Err(e) => {
-                        warn!("[Place] error @ {:?}: {:?}", cell, e);
+                } else if on_neuron {
+                    warn!("[wire] that's the source — pick a different target or Esc");
+                } else if !routing.fsm.commit_anchor(cell, &grid.0, &routes.0) {
+                    warn!("[wire] anchor at {:?} blocked", cell);
+                }
+            }
+        }
+        pointer.press = None;
+        return;
+    }
+
+    // ── 2. Idle: record a world press; dispatch on release (click vs drag) ──
+    if mouse.just_pressed(MouseButton::Left) && !over_egui {
+        if let Some((cell, frac)) = cursor_cell_frac(&windows, &cam_q, edit.layer) {
+            let screen = cursor_screen(&windows).unwrap_or(Vec2::ZERO);
+            match grid.0.get(cell) {
+                CellContents::Neuron(_) => {
+                    if hit_region(frac.x, frac.y, DEFAULT_INNER_FRAC) == HitRegion::Rim {
+                        routing.fsm.grab(cell); // rim = wire-stub → start a wire now
+                        info!("[wire] grab from {:?} (rim)", cell);
+                        pointer.press = None;
+                    } else {
+                        pointer.press = Some(Press { screen, target: PressTarget::Body(cell) });
                     }
+                }
+                _ => {
+                    let target = routes
+                        .0
+                        .edge_at_wire_cell(cell)
+                        .map(PressTarget::Edge)
+                        .unwrap_or(PressTarget::Empty);
+                    pointer.press = Some(Press { screen, target });
+                }
+            }
+        }
+    }
+
+    if !mouse.just_released(MouseButton::Left) {
+        return;
+    }
+    let press = pointer.press.take();
+    let release_cell = cursor_cell(&windows, &cam_q, edit.layer);
+    let release_screen = cursor_screen(&windows);
+
+    // ── 2a. Rack swatch drop. egui captures the pointer for the whole swatch drag, so
+    //        `over_egui` stays true — resolve on release by the armed flag, not the gate.
+    if let Some(kind) = rack.armed.take() {
+        if let (Some(rs), Some(tr)) = (release_screen, rack.trash_rect) {
+            if tr.contains(egui::pos2(rs.x, rs.y)) {
+                info!("[rack] swatch on trash — nothing to delete");
+                return;
+            }
+        }
+        let Some(cell) = release_cell else {
+            return;
+        };
+        if let CellContents::Neuron(old) = grid.0.get(cell) {
+            match swap_action(old, kind, fixed.0.contains(cell)) {
+                SwapAction::RejectFixedPin => {
+                    warn!("[rack] {:?} is a fixed I/O pin — not overwritable", cell)
+                }
+                SwapAction::InPlace => {
+                    history.record(&grid.0, &routes.0);
+                    let r = {
+                        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                        ops.replace_kind(cell, kind)
+                    };
+                    match r {
+                        Ok(impact) => {
+                            info!("[rack] {:?} → {:?} @ {:?} (impact {:?})", old, kind, cell, impact);
+                            sim.recompile(&grid.0, &routes.0);
+                            refresh_cost(&grid.0, &routes.0, &mut cost);
+                        }
+                        Err(e) => warn!("[rack] replace_kind error: {:?}", e),
+                    }
+                }
+            }
+        } else if routes.0.edge_at_wire_cell(cell).is_some() {
+            warn!("[rack] {:?} has a wire — can't place there", cell);
+        } else {
+            history.record(&grid.0, &routes.0);
+            let r = {
+                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                ops.place_neuron(cell, kind)
+            };
+            match r {
+                Ok(_) => {
+                    info!("[rack] placed {:?} @ {:?}", kind, cell);
+                    sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
+                }
+                Err(e) => warn!("[rack] place error @ {:?}: {:?}", cell, e),
+            }
+        }
+        return;
+    }
+
+    // ── 2b. World press → click vs drag ──
+    let Some(press) = press else {
+        return;
+    };
+    let moved = match release_screen {
+        Some(r) => (r - press.screen).length() > DRAG_PX,
+        None => false,
+    };
+    match press.target {
+        PressTarget::Body(src) => {
+            if !matches!(grid.0.get(src), CellContents::Neuron(_)) {
+                return; // moved/deleted out from under us
+            }
+            if moved {
+                // body drag = move. Pins immovable (§4.2.2④); free needs the gate.
+                if fixed.0.contains(src) {
+                    warn!("[move] {:?} is a fixed I/O pin — connectable, not movable", src);
+                } else if let Some(reason) = movability_reason(&routes.0, src) {
+                    warn!("[move] {:?} not movable: {}", src, reason);
+                } else {
+                    // Relocate + guided hand-redraw is Phase D3; D2 detects + logs intent.
+                    let dest = release_cell
+                        .map(|c| format!("{c:?}"))
+                        .unwrap_or_else(|| "off-grid".into());
+                    info!("[move] {:?} → {} (relocate+redraw lands in D3)", src, dest);
                 }
             } else {
-                warn!("[Place] cell {:?} is not empty ({:?})", cell, contents);
+                edit.selected = Some(Selection::Neuron(src));
+                info!("[select] neuron {:?}", src);
             }
         }
-
-        Tool::Connect => {
-            if !matches!(contents, CellContents::Neuron(_)) {
-                if edit.connect_from.take().is_some() {
-                    info!("[Connect] cancelled (clicked empty cell)");
-                } else {
-                    warn!("[Connect] cell {:?} is not a neuron", cell);
-                }
-                return;
-            }
-            match edit.connect_from {
-                None => {
-                    edit.connect_from = Some(cell);
-                    info!("[Connect] from {:?} — click target neuron", cell);
-                }
-                Some(from) if from == cell => {
-                    warn!("[Connect] same cell clicked twice, ignored");
-                }
-                Some(from) => {
-                    edit.connect_from = None;
-                    // Route
-                    let path = route(&grid.0, &routes.0, from, cell);
-                    match path {
-                        None => {
-                            warn!("[Connect] no route from {:?} to {:?}", from, cell);
-                        }
-                        Some(path) => {
-                            let tree = PathTree::from_path(path).unwrap();
-                            history.record(&grid.0, &routes.0);
-                            let ok = {
-                                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                                ops.place_edge(tree, 1.0, 1.0, false, None)
-                            };
-                            match ok {
-                                Ok(_) => {
-                                    info!("[Connect] edge {:?} → {:?} placed", from, cell);
-                                    sim.recompile(&grid.0, &routes.0);
-                                    refresh_cost(&grid.0, &routes.0, &mut cost);
-                                }
-                                Err(e) => {
-                                    warn!("[Connect] place_edge error: {:?}", e);
-                                }
-                            }
-                        }
-                    }
-                }
+        PressTarget::Edge(eid) => {
+            if !moved {
+                edit.selected = Some(Selection::Edge(eid));
+                info!("[select] edge {:?}", eid);
             }
         }
-
-        Tool::Delete => {
-            if !matches!(contents, CellContents::Neuron(_)) {
-                warn!("[Delete] cell {:?} is not a neuron", cell);
-                return;
-            }
-            history.record(&grid.0, &routes.0);
-            let result = {
-                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                ops.remove_neuron(cell)
-            };
-            match result {
-                Ok(impact) => {
-                    info!("[Delete] removed neuron @ {:?}, impact: {:?}", cell, impact);
-                    sim.recompile(&grid.0, &routes.0);
-                    refresh_cost(&grid.0, &routes.0, &mut cost);
-                }
-                Err(e) => {
-                    warn!("[Delete] error @ {:?}: {:?}", cell, e);
-                }
+        PressTarget::Empty => {
+            if !moved {
+                edit.selected = None;
+                info!("[select] cleared");
             }
         }
-
-        Tool::Replace => {
-            if !matches!(contents, CellContents::Neuron(_)) {
-                warn!("[Replace] cell {:?} is not a neuron", cell);
-                return;
-            }
-            history.record(&grid.0, &routes.0);
-            let result = {
-                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                ops.replace_kind(cell, edit.place_kind)
-            };
-            match result {
-                Ok(impact) => {
-                    info!(
-                        "[Replace] {:?} → {:?} @ {:?}, impact: {:?}",
-                        contents, edit.place_kind, cell, impact
-                    );
-                    sim.recompile(&grid.0, &routes.0);
-                    refresh_cost(&grid.0, &routes.0, &mut cost);
-                }
-                Err(e) => {
-                    warn!("[Replace] error @ {:?}: {:?}", cell, e);
-                }
-            }
-        }
-
-        Tool::Move => match edit.move_from {
-            None => {
-                if !matches!(contents, CellContents::Neuron(_)) {
-                    warn!("[Move] cell {:?} is not a neuron", cell);
-                    return;
-                }
-                if let Some(reason) = movability_reason(&routes.0, cell) {
-                    warn!("[Move] {:?} not movable: {} — use Delete + rebuild", cell, reason);
-                    return;
-                }
-                edit.move_from = Some(cell);
-                info!("[Move] from {:?} — click an empty destination cell", cell);
-            }
-            Some(src) => {
-                // Destination must be free of BOTH a neuron and a wire.
-                if contents != CellContents::Empty || routes.0.edge_at_wire_cell(cell).is_some() {
-                    warn!("[Move] destination {:?} not free (neuron or wire) — pick another", cell);
-                    return;
-                }
-                let CellContents::Neuron(kind) = grid.0.get(src) else {
-                    warn!("[Move] source {:?} is no longer a neuron", src);
-                    edit.move_from = None;
-                    return;
-                };
-                // Gather incident edges before mutating: (other endpoint, src_is_root, d, weight).
-                let mut recorded: Vec<(CellCoord, bool, f32, f32)> = Vec::new();
-                for &eid in routes.0.edges_at_endpoint(src) {
-                    let edge = routes.0.get(eid).expect("endpoint edge must exist");
-                    let root = edge.tree.root();
-                    let leaf = edge.tree.leaves().next().expect("movable => single leaf").1;
-                    let src_is_root = root == src;
-                    let other = if src_is_root { leaf } else { root };
-                    recorded.push((other, src_is_root, edge.thickness_d, edge.weight));
-                }
-                history.record(&grid.0, &routes.0);
-                // Remove source (cascades its edges) then place it at the destination.
-                {
-                    let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                    if let Err(e) = ops.remove_neuron(src) {
-                        warn!("[Move] remove failed: {:?}", e);
-                        edit.move_from = None;
-                        return;
-                    }
-                    if let Err(e) = ops.place_neuron(cell, kind) {
-                        warn!("[Move] place at dest failed: {:?}", e);
-                        edit.move_from = None;
-                        return;
-                    }
-                }
-                // Re-route each former edge to/from the new position (direction preserved).
-                let (mut reconnected, mut dropped) = (0u32, 0u32);
-                for (other, src_is_root, th, w) in recorded {
-                    let (from, to) = if src_is_root { (cell, other) } else { (other, cell) };
-                    if let Some(path) = route(&grid.0, &routes.0, from, to) {
-                        let tree = PathTree::from_path(path).unwrap();
-                        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                        match ops.place_edge(tree, th, w, false, None) {
-                            Ok(_) => reconnected += 1,
-                            Err(e) => {
-                                warn!("[Move] re-route {:?}->{:?} failed: {:?}", from, to, e);
-                                dropped += 1;
-                            }
-                        }
-                    } else {
-                        warn!("[Move] no route to reconnect {:?} <-> {:?} — edge dropped", cell, other);
-                        dropped += 1;
-                    }
-                }
-                info!(
-                    "[Move] {:?} -> {:?}: {} edge(s) reconnected, {} dropped",
-                    src, cell, reconnected, dropped
-                );
-                edit.move_from = None;
-                sim.recompile(&grid.0, &routes.0);
-                refresh_cost(&grid.0, &routes.0, &mut cost);
-            }
-        },
-
-        // Hand-draw wiring is driven by `routing_interaction` (it owns the click);
-        // this handler must not also act on the same press.
-        Tool::Draw => {}
     }
 }
 
-/// Raycast the cursor onto the current edit layer's plane and snap to a cell. Shared
-/// by `handle_edit_click`, `routing_interaction`, and `draw_live_route` so all three
-/// agree on which cell the pointer is over. `None` when there's no window/cursor/camera
-/// or the ray misses the plane.
-fn cursor_cell(
+/// The window's cursor position in logical px (≈ egui points), or `None`.
+fn cursor_screen(windows: &Query<&Window>) -> Option<Vec2> {
+    windows.get_single().ok().and_then(|w| w.cursor_position())
+}
+
+/// Raycast the cursor onto the current layer's plane and return the cell PLUS the
+/// in-cell fractional offset from the cell center, each component in `[-0.5, 0.5]`
+/// (cell edges at ±0.5). The fraction feeds `hit_region` for the body/rim split (§8-A).
+/// `None` when there's no window/cursor/camera or the ray misses the plane.
+fn cursor_cell_frac(
     windows: &Query<&Window>,
     cam_q: &Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     layer: i32,
-) -> Option<CellCoord> {
+) -> Option<(CellCoord, Vec2)> {
     let cursor = windows.get_single().ok().and_then(|w| w.cursor_position())?;
     let (camera, cam_transform) = cam_q.get_single().ok()?;
     let ray = camera.viewport_to_world(cam_transform, cursor).ok()?;
@@ -1037,129 +1017,25 @@ fn cursor_cell(
         return None;
     }
     let p = ray.origin + dir * t;
-    let cx = (p.x / CELL_PITCH).round() as i32;
-    let cy = (p.z / CELL_PITCH).round() as i32;
-    Some(CellCoord::new(layer, cx, cy))
+    let gx = p.x / CELL_PITCH;
+    let gy = p.z / CELL_PITCH;
+    let (cx, cy) = (gx.round(), gy.round());
+    Some((CellCoord::new(layer, cx as i32, cy as i32), Vec2::new(gx - cx, gy - cy)))
 }
 
-// ── Hand-draw routing driver (§3, Phase C4) ───────────────────────────────────
-
-/// Drive the ROUTING FSM from pointer + keys while the `Draw` tool is active. This is
-/// the thin Bevy glue over `build_ui::routing_fsm` — all wiring logic lives there.
-///
-/// - Press on a neuron (idle) → `grab` (chain starts at that pin/neuron).
-/// - Click an empty cell (routing) → `commit_anchor` (drop an elbow anchor).
-/// - Click a *different* neuron (routing) → `finish` → `place_edge` with params from
-///   `routing.context` (`Fresh` ⇒ defaults; `MoveRedraw` ⇒ original params, fix ①).
-/// - `R` flip elbow · `Backspace` retract last anchor · `Esc` cancel (while routing).
-///
-/// `history.record` runs before a committed edge unless `routing.suppress_record`
-/// (fix ③ seam, always false in Phase C). The legacy Connect/Move tools stay until
-/// Phase D; `handle_edit_click` no-ops on `Tool::Draw`, so there's no double-fire.
-#[allow(clippy::too_many_arguments)]
-fn routing_interaction(
-    mouse: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    windows: Query<&Window>,
-    cam_q: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
-    edit: Res<EditState>,
-    mut routing: ResMut<Routing>,
-    mut grid: ResMut<GridRes>,
-    mut routes: ResMut<RoutesRes>,
-    mut sim: ResMut<Sim>,
-    mut cost: ResMut<CostReadout>,
-    mut history: ResMut<History>,
-    mut contexts: EguiContexts,
-) {
-    // Leaving the Draw tool (or edit mode) mid-chain abandons the in-progress route.
-    if !edit.edit_mode || edit.tool != Tool::Draw {
-        if routing.fsm.is_routing() {
-            routing.fsm.cancel();
-        }
-        return;
-    }
-
-    // Keys act only while a chain is in progress (so R stays sim-reset otherwise).
-    if routing.fsm.is_routing() {
-        if keys.just_pressed(KeyCode::KeyR) {
-            routing.fsm.flip();
-            info!("[Draw] flip elbow");
-        }
-        if keys.just_pressed(KeyCode::Backspace) {
-            routing.fsm.backspace();
-            info!("[Draw] backspace");
-        }
-        if keys.just_pressed(KeyCode::Escape) {
-            routing.fsm.cancel();
-            info!("[Draw] cancel");
-        }
-    }
-
-    if !mouse.just_pressed(MouseButton::Left) {
-        return;
-    }
-    if contexts.ctx_mut().wants_pointer_input() {
-        return; // egui consumed this click
-    }
-    let Some(cell) = cursor_cell(&windows, &cam_q, edit.layer) else {
-        return;
-    };
-    let on_neuron = matches!(grid.0.get(cell), CellContents::Neuron(_));
-
-    if !routing.fsm.is_routing() {
-        // Idle: grab a route from a neuron/pin (any cell with a neuron).
-        if on_neuron {
-            routing.fsm.grab(cell);
-            info!("[Draw] grab from {:?}", cell);
-        } else {
-            warn!("[Draw] {:?} is not a neuron — click a pin to start", cell);
-        }
-        return;
-    }
-
-    // Routing: a different neuron finishes; an empty cell drops an anchor.
-    let source = routing.fsm.chain()[0];
-    if on_neuron && cell != source {
-        // Snapshot the params BEFORE the mutable finish() borrow.
-        let params = match &routing.context {
-            RouteContext::Fresh => EdgeParams::fresh(),
-            RouteContext::MoveRedraw(p) => p.clone(),
-        };
-        let suppress = routing.suppress_record;
-        match routing.fsm.finish(cell, &grid.0, &routes.0) {
-            Some(path) => match PathTree::from_path(path) {
-                Ok(tree) => {
-                    if !suppress {
-                        history.record(&grid.0, &routes.0);
-                    }
-                    let ok = {
-                        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                        ops.place_edge(tree, params.d, params.weight, params.plastic, params.mod_source)
-                    };
-                    match ok {
-                        Ok(_) => {
-                            info!("[Draw] edge {:?} → {:?} placed", source, cell);
-                            sim.recompile(&grid.0, &routes.0);
-                            refresh_cost(&grid.0, &routes.0, &mut cost);
-                        }
-                        Err(e) => warn!("[Draw] place_edge error: {:?}", e),
-                    }
-                }
-                Err(e) => warn!("[Draw] bad path: {:?}", e),
-            },
-            None => warn!("[Draw] blocked finish to {:?} — still routing", cell),
-        }
-    } else if on_neuron {
-        warn!("[Draw] clicked the source pin — pick a different target or Esc");
-    } else if !routing.fsm.commit_anchor(cell, &grid.0, &routes.0) {
-        warn!("[Draw] anchor at {:?} is blocked", cell);
-    }
+/// Cell under the cursor on the current layer (snap only; drops the fraction).
+fn cursor_cell(
+    windows: &Query<&Window>,
+    cam_q: &Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    layer: i32,
+) -> Option<CellCoord> {
+    cursor_cell_frac(windows, cam_q, layer).map(|(c, _)| c)
 }
 
 /// Render the in-progress route: the committed chain (dim) + the live segment from the
 /// last anchor to the cursor, WHITE if clear / RED if blocked (§3④, a visible refusal,
 /// not a silent no-op). `live_segment` is `&mut self` (it caches the resolved elbow
-/// orientation for hysteresis), so this takes `ResMut<Routing>`. Draw tool + edit only.
+/// orientation for hysteresis), so this takes `ResMut<Routing>`. Edit mode only.
 fn draw_live_route(
     edit: Res<EditState>,
     mut routing: ResMut<Routing>,
@@ -1169,7 +1045,7 @@ fn draw_live_route(
     routes: Res<RoutesRes>,
     mut gizmos: Gizmos,
 ) {
-    if !edit.edit_mode || edit.tool != Tool::Draw || !routing.fsm.is_routing() {
+    if !edit.edit_mode || !routing.fsm.is_routing() {
         return;
     }
     // Committed chain (dim white) — clone first: live_segment borrows `routing` mutably.
@@ -1286,29 +1162,41 @@ fn draw_neuron_outlines(grid: Res<GridRes>, mut gizmos: Gizmos) {
     }
 }
 
-/// When a Connect source is pending, mark its (x,y) projected onto the CURRENT
-/// edit layer (white cuboid) + a short vertical stub toward the real source
-/// layer — so the user sees where they're connecting from after switching layers
-/// (the source itself is off on another layer, off-screen). Edit mode only.
-fn draw_connect_source(edit: Res<EditState>, mut gizmos: Gizmos) {
+/// §8-A hover hint (hitbox A rider ①): when the cursor is over a neuron, reveal the
+/// body/rim split — an inner body square + the cell-edge rim outline — so the otherwise
+/// invisible boundary is visible ON HOVER ONLY (the rest state stays clean on the 20-pin
+/// fixture). A fixed pin's rim is tinted blue to read "connectable, not movable"; free
+/// tissue is warm. Edit mode only.
+fn draw_hover(edit: Res<EditState>, fixed: Res<FixedPins>, mut gizmos: Gizmos) {
     if !edit.edit_mode {
         return;
     }
-    let Some(src) = edit.connect_from else {
+    let Some(cell) = edit.hover else {
         return;
     };
-    let proj = CellCoord::new(edit.layer, src.x, src.y).to_world();
-    let mark = Color::srgb(1.0, 1.0, 1.0);
-    gizmos.cuboid(
-        Transform::from_translation(proj).with_scale(Vec3::splat(0.7)),
-        mark,
-    );
-    let dl = (src.layer - edit.layer) as f32;
-    if dl != 0.0 {
-        // Layer maps to world-Y (see to_world / draw_lattice); stub points up/down.
-        let tip = proj + Vec3::new(0.0, dl.signum() * CELL_PITCH * 0.8, 0.0);
-        gizmos.linestrip([proj, tip], mark);
-    }
+    let c = cell.to_world();
+    let y = c.y;
+    let body = CELL_PITCH * 0.5 * DEFAULT_INNER_FRAC; // body half-extent (world)
+    let edge = CELL_PITCH * 0.5;
+    let square = |g: &mut Gizmos, half: f32, color: Color| {
+        g.linestrip(
+            [
+                Vec3::new(c.x - half, y, c.z - half),
+                Vec3::new(c.x + half, y, c.z - half),
+                Vec3::new(c.x + half, y, c.z + half),
+                Vec3::new(c.x - half, y, c.z + half),
+                Vec3::new(c.x - half, y, c.z - half),
+            ],
+            color,
+        )
+    };
+    let rim_color = if fixed.0.contains(cell) {
+        Color::srgb(0.45, 0.70, 1.0) // pin: connectable, not movable
+    } else {
+        Color::srgb(1.0, 0.92, 0.45) // free tissue
+    };
+    square(&mut gizmos, body, Color::srgba(0.92, 0.92, 0.96, 0.55)); // inner body
+    square(&mut gizmos, edge, rim_color); // outer rim
 }
 
 // ── Lattice gizmo ─────────────────────────────────────────────────────────────
@@ -1412,50 +1300,63 @@ fn draw_lattice(mut gizmos: Gizmos, edit: Res<EditState>, grid: Res<GridRes>) {
 
 // ── egui left panel ───────────────────────────────────────────────────────────
 
-fn ui_left_panel(mut contexts: EguiContexts, mut edit: ResMut<EditState>) {
-    egui::SidePanel::left("left_panel").show(contexts.ctx_mut(), |ui| {
-        ui.heading("Tools");
-        for (tool, label) in [
-            (Tool::Select, "Select"),
-            (Tool::Place, "Place"),
-            (Tool::Draw, "Draw (§3)"),
-            (Tool::Connect, "Connect"),
-            (Tool::Delete, "Delete"),
-            (Tool::Move, "Move"),
-            (Tool::Replace, "Replace"),
+/// The left vertical rack (§1 ASCII, Q4): source/title on top → exc / inh / mod
+/// swatches (color + name + a color-INDEPENDENT glyph for colorblind safety) → trash
+/// slot at the bottom. Holds FREE TISSUE ONLY — sensor/motor are fixed pins given by
+/// the puzzle (§4.2.1 / §4.2.2). Drag a swatch onto the grid to place/swap; the drop is
+/// resolved in `pointer_interaction` (it arms `Rack` here on drag-start).
+fn ui_left_panel(
+    mut contexts: EguiContexts,
+    mut edit: ResMut<EditState>,
+    mut rack: ResMut<Rack>,
+    mut pending_fit: ResMut<PendingFit>,
+) {
+    egui::SidePanel::left("rack").min_width(120.0).show(contexts.ctx_mut(), |ui| {
+        ui.heading("源 · Rack");
+        ui.small("drag a swatch onto the grid");
+        ui.separator();
+        // Free-tissue swatches. Glyph is redundant with color (Q4 colorblind-safe):
+        // ▲ excitatory, ▼ inhibitory, ◆ modulator.
+        let w = ui.available_width();
+        for (kind, name, glyph) in [
+            (NeuronKind::InterExc, "inter+", "▲"),
+            (NeuronKind::InterInh, "inter−", "▼"),
+            (NeuronKind::Modulator, "mod", "◆"),
         ] {
-            if ui.selectable_label(edit.tool == tool, label).clicked() {
-                edit.tool = tool;
-                edit.connect_from = None;
-                edit.move_from = None;
+            let selected = edit.place_kind == kind;
+            let text = egui::RichText::new(format!("{glyph}  {name}")).color(kind_color(kind));
+            let mut btn = egui::Button::new(text).sense(egui::Sense::click_and_drag());
+            if selected {
+                btn = btn.fill(egui::Color32::from_gray(70));
+            }
+            let resp = ui.add_sized([w, 30.0], btn);
+            if resp.clicked() || resp.drag_started() {
+                edit.place_kind = kind;
+            }
+            if resp.drag_started() {
+                rack.armed = Some(kind);
             }
         }
         ui.separator();
-        ui.heading("Type");
-        for (kind, label) in [
-            (NeuronKind::SensorOn, "sensor"),
-            (NeuronKind::InterExc, "inter+"),
-            (NeuronKind::InterInh, "inter-"),
-            (NeuronKind::Modulator, "modulator"),
-            (NeuronKind::Motor, "motor"),
-        ] {
-            let selected = edit.place_kind == kind;
-            let text = egui::RichText::new(label).color(kind_color(kind));
-            if ui.selectable_label(selected, text).clicked() {
-                edit.place_kind = kind;
-            }
-        }
+        let trash = ui.add_sized([w, 32.0], egui::Button::new("🗑  trash"));
+        rack.trash_rect = Some(trash.rect);
+        ui.small("drop a neuron here to delete");
         ui.separator();
         ui.heading("Layer");
         ui.horizontal(|ui| {
+            // These also request a fit so the camera follows the layer (no wrong-layer
+            // trap: pins on L0 are clickable only when the camera is framing L0).
             if ui.button("- down").clicked() {
                 edit.layer -= 1;
+                pending_fit.0 = true;
             }
-            ui.label(format!("{}", edit.layer));
+            ui.label(format!("L{}", edit.layer));
             if ui.button("+ up").clicked() {
                 edit.layer += 1;
+                pending_fit.0 = true;
             }
         });
+        ui.small("1/2/3 quick-pick · [ ] layer");
     });
 }
 
@@ -1466,7 +1367,6 @@ fn ui_top_bar(
     mut sim: ResMut<Sim>,
     mut edit: ResMut<EditState>,
     cost: Res<CostReadout>,
-    grid: Res<GridRes>,
 ) {
     egui::TopBottomPanel::top("top_bar").show(contexts.ctx_mut(), |ui| {
         ui.horizontal(|ui| {
@@ -1495,21 +1395,6 @@ fn ui_top_bar(
                 "cost  vol {:.0} um3   memb {:.0} um2   static {:.0} pJ/s",
                 cost.volume_um3, cost.membrane_um2, cost.static_pj_s
             ));
-            if let Some(src) = edit.connect_from {
-                let kind_txt = match grid.0.get(src) {
-                    CellContents::Neuron(k) => format!("{k:?}"),
-                    _ => "?".into(),
-                };
-                let dl = src.layer - edit.layer;
-                ui.separator();
-                ui.colored_label(
-                    egui::Color32::from_rgb(0xFF, 0xD0, 0x60),
-                    format!(
-                        "connecting from {kind_txt}@L{} ({},{})  Δlayer {dl:+}",
-                        src.layer, src.x, src.y
-                    ),
-                );
-            }
         });
     });
 }
