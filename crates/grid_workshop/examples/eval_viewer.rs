@@ -138,10 +138,14 @@ const DRAG_PX: f32 = 6.0;
 #[derive(Resource, Default)]
 struct Routing {
     fsm: grid_workshop::build_ui::routing_fsm::RoutingFsm,
-    context: RouteContext, // Fresh in C; D3 sets MoveRedraw per queued edge (fix ①)
-    #[allow(dead_code)] // consumed by D3 compound-undo (fix ③)
+    /// Params a finished wire adopts: Fresh ⇒ defaults; MoveRedraw ⇒ the moved edge's
+    /// original params during a move's guided redraw (fix ①).
+    context: RouteContext,
+    /// True while a move's redraw queue drains, so per-finish `history.record` is
+    /// skipped — the whole move stays one compound undo unit (fix ③).
     suppress_record: bool,
-    #[allow(dead_code)] // filled by D3 move-redraw queue (fix ①/③)
+    /// Edges torn by a move, awaiting hand-redraw (fix ①/③); the front item's params
+    /// are mirrored into `context`.
     redraw_queue: Vec<RedrawItem>,
 }
 
@@ -152,7 +156,6 @@ struct Routing {
 enum RouteContext {
     #[default]
     Fresh,
-    #[allow(dead_code)] // set by D3
     MoveRedraw(EdgeParams),
 }
 
@@ -171,8 +174,8 @@ impl EdgeParams {
     }
 }
 
-/// One edge the player must hand-redraw after a move (D3 fills the queue).
-#[allow(dead_code)] // consumed by D3
+/// One edge the player must hand-redraw after a move; `from`/`to` are the endpoints
+/// (the moved end already swapped to the destination), `params` the original edge's.
 struct RedrawItem {
     from: CellCoord,
     to: CellCoord,
@@ -788,8 +791,26 @@ fn pointer_interaction(
         if routing.fsm.is_routing() {
             routing.fsm.cancel();
         }
+        // Abandoning edit mode mid-move-redraw closes the unit cleanly (Undo still
+        // restores the whole pre-move circuit).
+        routing.redraw_queue.clear();
+        routing.suppress_record = false;
+        routing.context = RouteContext::Fresh;
         pointer.press = None;
         rack.armed = None;
+        return;
+    }
+
+    // Move-redraw abandon: Esc clears the remaining guided-redraw queue. The move stays
+    // ONE undo unit (Undo restores the whole pre-move circuit), so abandoning mid-queue
+    // is safe; the un-redrawn edges are simply gone.
+    if !routing.redraw_queue.is_empty() && keys.just_pressed(KeyCode::Escape) {
+        let n = routing.redraw_queue.len();
+        routing.redraw_queue.clear();
+        routing.suppress_record = false;
+        routing.context = RouteContext::Fresh;
+        routing.fsm.cancel();
+        warn!("[move] redraw abandoned — {} edge(s) not redrawn (Undo to restore the move)", n);
         return;
     }
 
@@ -839,6 +860,27 @@ fn pointer_interaction(
                                         info!("[wire] edge {:?} → {:?} placed", source, cell);
                                         sim.recompile(&grid.0, &routes.0);
                                         refresh_cost(&grid.0, &routes.0, &mut cost);
+                                        // Guided move-redraw advance (fix ①/③): consume the
+                                        // item whose params we just used, then arm the next
+                                        // edge or close the move as ONE undo unit.
+                                        if !routing.redraw_queue.is_empty() {
+                                            routing.redraw_queue.remove(0);
+                                            let next = routing
+                                                .redraw_queue
+                                                .first()
+                                                .map(|it| (it.params.clone(), it.from, it.to));
+                                            match next {
+                                                Some((p, nf, nt)) => {
+                                                    routing.context = RouteContext::MoveRedraw(p);
+                                                    info!("[move] redraw next: {:?} → {:?}", nf, nt);
+                                                }
+                                                None => {
+                                                    routing.suppress_record = false;
+                                                    routing.context = RouteContext::Fresh;
+                                                    info!("[move] redraw complete — the whole move is one undo unit");
+                                                }
+                                            }
+                                        }
                                     }
                                     Err(e) => warn!("[wire] place_edge error: {:?}", e),
                                 }
@@ -958,17 +1000,93 @@ fn pointer_interaction(
                 return; // moved/deleted out from under us
             }
             if moved {
-                // body drag = move. Pins immovable (§4.2.2④); free needs the gate.
+                // body drag = move (model B, §4.2): relocate + GUIDED hand-redraw with the
+                // original params preserved (fix ①), all one undo unit (fix ③). Pins are
+                // immovable (§4.2.2④); free tissue needs the movability gate.
                 if fixed.0.contains(src) {
                     warn!("[move] {:?} is a fixed I/O pin — connectable, not movable", src);
                 } else if let Some(reason) = movability_reason(&routes.0, src) {
                     warn!("[move] {:?} not movable: {}", src, reason);
+                } else if let Some(dest) = release_cell {
+                    let dest_free = matches!(grid.0.get(dest), CellContents::Empty)
+                        && routes.0.edge_at_wire_cell(dest).is_none();
+                    let CellContents::Neuron(kind) = grid.0.get(src) else {
+                        return;
+                    };
+                    if dest == src {
+                        // dropped on itself — no move
+                    } else if !dest_free {
+                        warn!("[move] destination {:?} not free — drop on an empty cell", dest);
+                    } else {
+                        // (a) Capture ORIGINAL params per incident edge (fix ①), with the
+                        // moved end swapped to `dest`. A movable neuron has only single-leaf
+                        // non-plastic edges, so plastic/mod are false/None today — we carry
+                        // them anyway so the seam stays correct if movability loosens.
+                        let mut items: Vec<RedrawItem> = Vec::new();
+                        for &eid in routes.0.edges_at_endpoint(src) {
+                            let edge = routes.0.get(eid).expect("endpoint edge exists");
+                            let root = edge.tree.root();
+                            let leaf = edge.tree.leaves().next().expect("movable => single leaf").1;
+                            let src_is_root = root == src;
+                            let other = if src_is_root { leaf } else { root };
+                            let (from, to) = if src_is_root { (dest, other) } else { (other, dest) };
+                            items.push(RedrawItem {
+                                from,
+                                to,
+                                params: EdgeParams {
+                                    d: edge.thickness_d,
+                                    weight: edge.weight,
+                                    plastic: edge.plastic,
+                                    mod_source: edge.mod_source,
+                                },
+                            });
+                        }
+                        // (b) Open the compound undo unit (fix ③): one snapshot for the
+                        // whole move; suppress per-finish records while the queue drains.
+                        history.record(&grid.0, &routes.0);
+                        routing.suppress_record = true;
+                        // (c) Relocate (its edges cascade away).
+                        let mut relocate_err: Option<String> = None;
+                        {
+                            let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                            if let Err(e) = ops.remove_neuron(src) {
+                                relocate_err = Some(format!("remove: {e:?}"));
+                            } else if let Err(e) = ops.place_neuron(dest, kind) {
+                                relocate_err = Some(format!("place: {e:?}"));
+                            }
+                        }
+                        if let Some(msg) = relocate_err {
+                            warn!("[move] relocate {:?}→{:?} failed: {}", src, dest, msg);
+                            routing.suppress_record = false;
+                            return;
+                        }
+                        sim.recompile(&grid.0, &routes.0);
+                        refresh_cost(&grid.0, &routes.0, &mut cost);
+                        // (d) Load the guided-redraw queue + arm the first edge's params.
+                        let n = items.len();
+                        routing.redraw_queue = items;
+                        let first = routing
+                            .redraw_queue
+                            .first()
+                            .map(|it| (it.params.clone(), it.from, it.to));
+                        match first {
+                            Some((p, ff, ft)) => {
+                                routing.context = RouteContext::MoveRedraw(p);
+                                info!(
+                                    "[move] {:?}→{:?}; redraw {} edge(s) by hand — first {:?}→{:?} (rim-press to draw, Esc to abandon)",
+                                    src, dest, n, ff, ft
+                                );
+                            }
+                            None => {
+                                // (e) No edges → close the unit immediately.
+                                routing.suppress_record = false;
+                                routing.context = RouteContext::Fresh;
+                                info!("[move] {:?}→{:?} (no edges) — one undo unit", src, dest);
+                            }
+                        }
+                    }
                 } else {
-                    // Relocate + guided hand-redraw is Phase D3; D2 detects + logs intent.
-                    let dest = release_cell
-                        .map(|c| format!("{c:?}"))
-                        .unwrap_or_else(|| "off-grid".into());
-                    info!("[move] {:?} → {} (relocate+redraw lands in D3)", src, dest);
+                    warn!("[move] dropped off-grid — move cancelled");
                 }
             } else {
                 edit.selected = Some(Selection::Neuron(src));
