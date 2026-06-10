@@ -8,6 +8,7 @@
 //! engine-coupling backdoor.
 
 pub mod fixture;
+pub mod hit_region;
 pub mod kind_policy;
 pub mod orientation;
 pub mod overlap;
