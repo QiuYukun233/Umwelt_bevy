@@ -50,8 +50,14 @@ impl Sim {
     fn reset(&mut self) {
         self.state = EvalState::new(&self.topo);
     }
-    fn step(&mut self) {
-        let inputs = vec![1.0_f32; self.topo.sensor_count]; // all sensors held ON
+    /// One tick. `over` is the per-sensor input override (§4.3); sensors past its end
+    /// (or when empty) default to 1.0 (held ON), so the default behaviour is unchanged
+    /// and a stale-length override after a recompile is harmless. eval is untouched —
+    /// only this caller chooses the inputs (§6).
+    fn step(&mut self, over: &[f32]) {
+        let inputs: Vec<f32> = (0..self.topo.sensor_count)
+            .map(|i| over.get(i).copied().unwrap_or(1.0))
+            .collect();
         step_eval(&self.topo, &mut self.state, &inputs);
     }
     fn recompile(&mut self, grid: &grid_workshop::Grid, routes: &grid_workshop::Routes) {
@@ -60,6 +66,15 @@ impl Sim {
         info!("[edit] sim recompiled ({} nodes)", self.topo.node_count);
     }
 }
+
+// ── Input override (§4.3 cybernetics: drive sensors live) ─────────────────────
+
+/// Per-sensor input the player drives via sliders (default 1.0 = held ON). Indexed by
+/// the topology's sensor order (`topo.node_coord[0..sensor_count]`). View/test state —
+/// never enters undo (§5.2). The eval crate is untouched; this is just the value
+/// `Sim::step` feeds in (§6).
+#[derive(Resource, Default)]
+struct InputOverride(Vec<f32>);
 
 // ── Edit state ────────────────────────────────────────────────────────────────
 
@@ -432,6 +447,7 @@ fn main() {
         .init_resource::<Routing>()
         .init_resource::<Rack>()
         .init_resource::<Pointer>()
+        .init_resource::<InputOverride>()
         .init_resource::<CostReadout>()
         .init_resource::<History>()
         .init_resource::<PendingFit>()
@@ -462,13 +478,14 @@ fn main() {
                 draw_struts,
                 draw_hover,
                 draw_live_route,
+                draw_overridden_sensors,
             ),
         )
         // egui panels run before the world pick AND before edit_pan_zoom, so the
         // pointer-over-panel gate (`wants_pointer_input`) reads fresh state.
         .add_systems(
             Update,
-            (ui_top_bar, ui_file_bar, ui_left_panel, ui_inspector)
+            (ui_top_bar, ui_file_bar, ui_left_panel, ui_inspector, ui_input_override)
                 .before(pointer_interaction)
                 .before(edit_pan_zoom),
         )
@@ -499,6 +516,7 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
          COST volume={:.0} um3  membrane={:.0} um2  static={:.0} pJ/s",
         cost.total_volume_um3, cost.total_membrane_um2, cost.total_static_pj_s
     );
+    commands.insert_resource(InputOverride(vec![1.0; topo.sensor_count]));
     commands.insert_resource(Sim {
         topo,
         state,
@@ -527,6 +545,7 @@ fn handle_keys(
     mut edit: ResMut<EditState>,
     mut pending_fit: ResMut<PendingFit>,
     routing: Res<Routing>,
+    over: Res<InputOverride>,
 ) {
     // --- Tab: toggle edit mode; camera swap is handled by sync_edit_camera ---
     if keys.just_pressed(KeyCode::Tab) {
@@ -546,7 +565,7 @@ fn handle_keys(
         );
     }
     if keys.just_pressed(KeyCode::KeyS) {
-        sim.step();
+        sim.step(&over.0);
         info!("[S] step -> tick {}", sim.state.tick);
     }
     // R resets the sim ONLY when not mid-draw; during a routing chain R is the elbow
@@ -1201,9 +1220,9 @@ fn strut_polyline(cells: &[CellCoord]) -> Vec<Vec3> {
 
 // ── Sim tick ──────────────────────────────────────────────────────────────────
 
-fn advance_sim(mut sim: ResMut<Sim>) {
+fn advance_sim(mut sim: ResMut<Sim>, over: Res<InputOverride>) {
     if sim.playing {
-        sim.step(); // one tick per frame ≈ real time (dt = 1/60)
+        sim.step(&over.0); // one tick per frame ≈ real time (dt = 1/60)
     }
 }
 
@@ -1493,6 +1512,7 @@ fn ui_top_bar(
     mut sim: ResMut<Sim>,
     mut edit: ResMut<EditState>,
     cost: Res<CostReadout>,
+    over: Res<InputOverride>,
 ) {
     egui::TopBottomPanel::top("top_bar").show(contexts.ctx_mut(), |ui| {
         ui.horizontal(|ui| {
@@ -1500,7 +1520,7 @@ fn ui_top_bar(
                 sim.playing = !sim.playing;
             }
             if ui.button("Step").clicked() {
-                sim.step();
+                sim.step(&over.0);
             }
             if ui.button("Reset").clicked() {
                 sim.reset();
@@ -1523,6 +1543,75 @@ fn ui_top_bar(
             ));
         });
     });
+}
+
+// ── egui bottom panel: input override (§4.3) ──────────────────────────────────
+
+/// Collapsible per-sensor input sliders [0,1] (§4.3 cybernetics): drag one LIVE during
+/// play and watch its sensor's activation/trace respond. Default 1.0 = held ON; a
+/// slider off 1.0 highlights its label (and `draw_overridden_sensors` rings the cell in
+/// the view). Keeps the override sized to the current `sensor_count`. View/test state —
+/// never undo (§5.2).
+fn ui_input_override(mut contexts: EguiContexts, sim: Res<Sim>, mut over: ResMut<InputOverride>) {
+    let n = sim.topo.sensor_count;
+    if n == 0 {
+        return;
+    }
+    if over.0.len() != n {
+        over.0.resize(n, 1.0);
+    }
+    egui::TopBottomPanel::bottom("input_override")
+        .resizable(true)
+        .show(contexts.ctx_mut(), |ui| {
+            egui::CollapsingHeader::new(format!("Sensor inputs ({n}) — drag live"))
+                .default_open(false)
+                .show(ui, |ui| {
+                    if ui.button("reset all → 1.0").clicked() {
+                        over.0.iter_mut().for_each(|v| *v = 1.0);
+                    }
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for i in 0..n {
+                            let coord = sim.topo.node_coord[i];
+                            let off = (over.0[i] - 1.0).abs() > 1e-3;
+                            ui.horizontal(|ui| {
+                                let label = format!("s{i} @L{} ({},{})", coord.layer, coord.x, coord.y);
+                                let text = if off {
+                                    egui::RichText::new(label)
+                                        .color(egui::Color32::from_rgb(0xFF, 0xC0, 0x40))
+                                        .strong()
+                                } else {
+                                    egui::RichText::new(label).weak()
+                                };
+                                ui.label(text);
+                                ui.add(egui::Slider::new(&mut over.0[i], 0.0..=1.0));
+                            });
+                        }
+                    });
+                });
+        });
+}
+
+/// Ring each sensor whose input override is off its 1.0 default (§4.3: "one glance to
+/// see which I've overridden"). Nothing draws when all sensors are at 1.0.
+fn draw_overridden_sensors(sim: Res<Sim>, over: Res<InputOverride>, mut gizmos: Gizmos) {
+    let h = CELL_PITCH * 0.6;
+    let amber = Color::srgb(1.0, 0.75, 0.2);
+    for i in 0..sim.topo.sensor_count {
+        if (over.0.get(i).copied().unwrap_or(1.0) - 1.0).abs() < 1e-3 {
+            continue;
+        }
+        let c = sim.topo.node_coord[i].to_world();
+        gizmos.linestrip(
+            [
+                Vec3::new(c.x - h, c.y, c.z - h),
+                Vec3::new(c.x + h, c.y, c.z - h),
+                Vec3::new(c.x + h, c.y, c.z + h),
+                Vec3::new(c.x - h, c.y, c.z + h),
+                Vec3::new(c.x - h, c.y, c.z - h),
+            ],
+            amber,
+        );
+    }
 }
 
 // ── egui file / history bar ─────────────────────────────────────────────────────
