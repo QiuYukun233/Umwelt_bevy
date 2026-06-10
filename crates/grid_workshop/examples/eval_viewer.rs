@@ -76,6 +76,19 @@ impl Sim {
 #[derive(Resource, Default)]
 struct InputOverride(Vec<f32>);
 
+/// Front-end display history for the all-neuron waveform (§4.3): one rolling ring of
+/// the last `WAVE_N` outputs PER node. This is a DISPLAY buffer, distinct from eval's
+/// `output_history` delay ring (sized by max-delay, engine-internal) — so the engine
+/// stays untouched. Reset on topology change / sim reset.
+const WAVE_N: usize = 128;
+
+#[derive(Resource, Default)]
+struct NodeHistory {
+    traces: Vec<std::collections::VecDeque<f32>>,
+    node_count: usize,
+    last_tick: u64,
+}
+
 // ── Edit state ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,6 +461,7 @@ fn main() {
         .init_resource::<Rack>()
         .init_resource::<Pointer>()
         .init_resource::<InputOverride>()
+        .init_resource::<NodeHistory>()
         .init_resource::<CostReadout>()
         .init_resource::<History>()
         .init_resource::<PendingFit>()
@@ -466,6 +480,7 @@ fn main() {
                 handle_keys,
                 pointer_interaction,
                 advance_sim,
+                record_history,
                 color_by_activation,
             )
                 .chain(),
@@ -485,7 +500,14 @@ fn main() {
         // pointer-over-panel gate (`wants_pointer_input`) reads fresh state.
         .add_systems(
             Update,
-            (ui_top_bar, ui_file_bar, ui_left_panel, ui_inspector, ui_input_override)
+            (
+                ui_top_bar,
+                ui_file_bar,
+                ui_left_panel,
+                ui_inspector,
+                ui_input_override,
+                ui_waveform,
+            )
                 .before(pointer_interaction)
                 .before(edit_pan_zoom),
         )
@@ -1226,6 +1248,30 @@ fn advance_sim(mut sim: ResMut<Sim>, over: Res<InputOverride>) {
     }
 }
 
+/// Push one sample per node into the display ring whenever the sim tick advances; reset
+/// the rings on a topology change or a tick rewind (reset/recompile). One sample per
+/// tick (nothing while paused).
+fn record_history(sim: Res<Sim>, mut hist: ResMut<NodeHistory>) {
+    use std::collections::VecDeque;
+    let (nc, tick) = (sim.topo.node_count, sim.state.tick);
+    if hist.node_count != nc || tick < hist.last_tick {
+        hist.traces = vec![VecDeque::with_capacity(WAVE_N); nc];
+        hist.node_count = nc;
+        hist.last_tick = tick;
+        // fall through to record the first sample of the new topology
+    } else if tick == hist.last_tick {
+        return; // no new tick → no sample
+    }
+    hist.last_tick = tick;
+    for i in 0..nc {
+        let t = &mut hist.traces[i];
+        if t.len() == WAVE_N {
+            t.pop_front();
+        }
+        t.push_back(sim.state.output[i].clamp(0.0, 1.0));
+    }
+}
+
 // ── Activation fill + neuron outlines ────────────────────────────────────────
 
 /// Activation = FILL (not glow). Each neuron's fill cube shows the warm type
@@ -1612,6 +1658,74 @@ fn draw_overridden_sensors(sim: Res<Sim>, over: Res<InputOverride>, mut gizmos: 
             amber,
         );
     }
+}
+
+/// All-neuron waveform (§4.3): each node's last `WAVE_N` outputs as a polyline, Y fixed
+/// [0,1], colored by kind (hand-drawn with the egui painter — no plot dependency). The
+/// selected neuron's trace is drawn thick + labeled (the "pinned" trace). Newest sample
+/// at the right edge; scrolls left as it fills. Teaching aid for §8-F: a wire INTO a
+/// sensor leaves that sensor's trace unmoved (eval-inert) while cost rises.
+fn ui_waveform(
+    mut contexts: EguiContexts,
+    sim: Res<Sim>,
+    hist: Res<NodeHistory>,
+    grid: Res<GridRes>,
+    edit: Res<EditState>,
+) {
+    let n = hist.node_count.min(sim.topo.node_count);
+    egui::TopBottomPanel::bottom("waveform").resizable(true).show(contexts.ctx_mut(), |ui| {
+        egui::CollapsingHeader::new("Waveform — all neurons, [0,1]")
+            .default_open(true)
+            .show(ui, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 130.0), egui::Sense::hover());
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 2.0, egui::Color32::from_gray(18));
+                // y gridlines at 0 / 0.5 / 1
+                for &g in &[0.0_f32, 0.5, 1.0] {
+                    let y = rect.bottom() - rect.height() * g;
+                    painter.line_segment(
+                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(40)),
+                    );
+                }
+                let selected = match edit.selected {
+                    Some(Selection::Neuron(c)) => Some(c),
+                    _ => None,
+                };
+                let xy = |j: usize, len: usize, v: f32| {
+                    // newest (j=len-1) at the right edge; older scroll left
+                    let age = (len - 1 - j) as f32 / (WAVE_N - 1) as f32;
+                    egui::pos2(rect.right() - rect.width() * age, rect.bottom() - rect.height() * v.clamp(0.0, 1.0))
+                };
+                let mut pinned: Option<(egui::Pos2, String, egui::Color32)> = None;
+                for i in 0..n {
+                    let trace = &hist.traces[i];
+                    if trace.len() < 2 {
+                        continue;
+                    }
+                    let coord = sim.topo.node_coord[i];
+                    let color = match grid.0.get(coord) {
+                        CellContents::Neuron(k) => kind_color(k),
+                        _ => egui::Color32::GRAY,
+                    };
+                    let is_sel = selected == Some(coord);
+                    let pts: Vec<egui::Pos2> =
+                        trace.iter().enumerate().map(|(j, &v)| xy(j, trace.len(), v)).collect();
+                    let width = if is_sel { 2.5 } else { 1.0 };
+                    let col = if is_sel { egui::Color32::WHITE } else { color };
+                    painter.add(egui::Shape::line(pts.clone(), egui::Stroke::new(width, col)));
+                    if is_sel {
+                        if let Some(&last) = pts.last() {
+                            pinned = Some((last, format!("sel @L{} ({},{})", coord.layer, coord.x, coord.y), col));
+                        }
+                    }
+                }
+                if let Some((p, label, col)) = pinned {
+                    painter.text(p, egui::Align2::RIGHT_BOTTOM, label, egui::FontId::monospace(11.0), col);
+                }
+            });
+    });
 }
 
 // ── egui file / history bar ─────────────────────────────────────────────────────
