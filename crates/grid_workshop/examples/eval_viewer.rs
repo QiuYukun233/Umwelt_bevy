@@ -22,8 +22,10 @@
 //! Edit-mode left-click (tools, see §5.2 spec): Select / Place / Connect / Delete /
 //!   Replace / Move. View-mode mouse: left-drag orbit, right-drag pan, scroll zoom.
 
+use bevy::gizmos::config::GizmoConfigGroup;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
+use bevy::reflect::Reflect;
 use bevy::render::camera::ScalingMode;
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin, PanOrbitCameraSystemSet};
@@ -36,6 +38,14 @@ use grid_workshop::{
     PathTree, Routes, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
 };
 use serde::{Deserialize, Serialize};
+
+// ── Gizmo config groups ───────────────────────────────────────────────────────
+
+/// Wires (committed struts + live preview) get their OWN gizmo group so they can be
+/// drawn thick WITHOUT thickening the lattice / neuron outlines / hover (which, when
+/// thickened globally, cluttered the neurons out of view).
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct WireGizmos;
 
 // ── Sim resource ──────────────────────────────────────────────────────────────
 
@@ -456,6 +466,7 @@ fn main() {
         .add_plugins(EguiPlugin)
         .add_plugins(PanOrbitCameraPlugin)
         .add_plugins((GridPlugin, GridRenderPlugin, RoutesPlugin))
+        .init_gizmo_group::<WireGizmos>()
         .init_resource::<EditState>()
         .init_resource::<Routing>()
         .init_resource::<Rack>()
@@ -552,13 +563,12 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
     commands.insert_resource(FixedPins(fixed_pins));
 }
 
-/// Thicken every gizmo line so wires (and the lattice) read clearly — 1px lines were
-/// the other half of the "wire invisible" problem (the color fix alone left them too
-/// thin). Global config: `gizmos.linestrip` has no per-call width. The dim lattice
-/// tolerates the extra weight fine.
+/// Wires thick (so they read), everything else thin (so the lattice/outlines don't
+/// clutter the neurons). The global-width attempt thickened everything and buried the
+/// neurons; this scopes the weight to the `WireGizmos` group only.
 fn configure_gizmos(mut store: ResMut<GizmoConfigStore>) {
-    let (config, _) = store.config_mut::<DefaultGizmoConfigGroup>();
-    config.line_width = 3.5;
+    store.config_mut::<DefaultGizmoConfigGroup>().0.line_width = 1.5; // lattice/outlines/hover
+    store.config_mut::<WireGizmos>().0.line_width = 4.0; // committed struts + live preview
 }
 
 fn refresh_cost(grid: &grid_workshop::Grid, routes: &grid_workshop::Routes, cost: &mut CostReadout) {
@@ -1211,7 +1221,7 @@ fn draw_live_route(
     cam_q: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
     grid: Res<GridRes>,
     routes: Res<RoutesRes>,
-    mut gizmos: Gizmos,
+    mut gizmos: Gizmos<WireGizmos>,
 ) {
     if !edit.edit_mode || !routing.fsm.is_routing() {
         return;
@@ -1320,7 +1330,7 @@ fn cell_min_corner(c: CellCoord) -> Vec3 {
 /// Draw each edge's path as a polyline ON THE STRUTS (min-corner nodes), with
 /// short stubs from the endpoint neuron centers onto the strut grid. Colored by
 /// the source neuron's type. NOT center-to-center (that is the rejected look).
-fn draw_struts(routes: Res<RoutesRes>, grid: Res<GridRes>, mut gizmos: Gizmos) {
+fn draw_struts(routes: Res<RoutesRes>, grid: Res<GridRes>, mut gizmos: Gizmos<WireGizmos>) {
     for (_eid, edge) in routes.0.edges() {
         let cells = edge.tree.cells();
         if cells.len() < 2 {
