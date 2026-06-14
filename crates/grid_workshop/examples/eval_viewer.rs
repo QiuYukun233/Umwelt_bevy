@@ -353,6 +353,65 @@ impl History {
     }
 }
 
+/// A transient, NON-BLOCKING notification (§4.2.1): an edit with connected consequences
+/// (cascade-delete tearing N edges, mod→non-mod kind demotion dropping plastic edges)
+/// pops one of these — never a modal confirm. Carries an Undo affordance and ages out on
+/// a timer. View/test state: never enters the undo stack (§5.2).
+#[derive(Resource, Default)]
+struct Toast {
+    message: Option<String>,
+    ttl: f32,
+}
+impl Toast {
+    const SHOW_SECS: f32 = 6.0;
+    fn show(&mut self, msg: impl Into<String>) {
+        self.message = Some(msg.into());
+        self.ttl = Self::SHOW_SECS;
+    }
+    fn clear(&mut self) {
+        self.message = None;
+        self.ttl = 0.0;
+    }
+}
+
+/// Undo one circuit edit: pop the latest snapshot, push the current state to redo, and
+/// resync sim + cost. Returns false if the undo stack was empty. Shared by the file bar
+/// and the undo-toast so both paths stay identical (§5.2 one-unit-per-edit).
+fn apply_undo(
+    history: &mut History,
+    grid: &mut Grid,
+    routes: &mut Routes,
+    sim: &mut Sim,
+    cost: &mut CostReadout,
+) -> bool {
+    let Some(prev) = history.undo.pop() else {
+        return false;
+    };
+    history.redo.push(capture(grid, routes));
+    restore(&prev, grid, routes);
+    sim.recompile(grid, routes);
+    refresh_cost(grid, routes, cost);
+    true
+}
+
+/// Redo: the mirror of [`apply_undo`].
+fn apply_redo(
+    history: &mut History,
+    grid: &mut Grid,
+    routes: &mut Routes,
+    sim: &mut Sim,
+    cost: &mut CostReadout,
+) -> bool {
+    let Some(next) = history.redo.pop() else {
+        return false;
+    };
+    history.undo.push(capture(grid, routes));
+    restore(&next, grid, routes);
+    sim.recompile(grid, routes);
+    refresh_cost(grid, routes, cost);
+    true
+}
+
 const SAVE_PATH: &str = "eval_viewer_save.json";
 
 fn kind_to_str(k: NeuronKind) -> &'static str {
@@ -500,6 +559,7 @@ fn main() {
         .init_resource::<NodeHistory>()
         .init_resource::<CostReadout>()
         .init_resource::<History>()
+        .init_resource::<Toast>()
         .init_resource::<PendingFit>()
         .add_systems(Startup, (build_scene, spawn_cameras_and_light, configure_gizmos))
         // Both cameras live at once (no mode): frame content, split the window into the
@@ -542,6 +602,7 @@ fn main() {
                 ui_inspector,
                 ui_input_override,
                 ui_waveform,
+                ui_toast,
             )
                 .before(pointer_interaction)
                 .before(edit_pan_zoom),
@@ -903,7 +964,9 @@ fn pointer_interaction(
     keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window>,
     cam_q: Query<(&Camera, &GlobalTransform), With<TwoDCamera>>,
-    split: Res<Split>,
+    // `split` + `fixed` bundled into ONE tuple param so we stay under Bevy's 16-param
+    // limit while adding `toast`; the bindings are unchanged in the body.
+    (split, fixed): (Res<Split>, Res<FixedPins>),
     mut edit: ResMut<EditState>,
     mut routing: ResMut<Routing>,
     mut rack: ResMut<Rack>,
@@ -913,7 +976,7 @@ fn pointer_interaction(
     mut sim: ResMut<Sim>,
     mut cost: ResMut<CostReadout>,
     mut history: ResMut<History>,
-    fixed: Res<FixedPins>,
+    mut toast: ResMut<Toast>,
     mut contexts: EguiContexts,
 ) {
     let over_egui = contexts.ctx_mut().wants_pointer_input();
@@ -1089,6 +1152,14 @@ fn pointer_interaction(
                             info!("[rack] {:?} → {:?} @ {:?} (impact {:?})", old, kind, cell, impact);
                             sim.recompile(&grid.0, &routes.0);
                             refresh_cost(&grid.0, &routes.0, &mut cost);
+                            // §4.2.1: mod→non-mod demotes its dependent plastic edges to
+                            // fixed — a connected consequence → non-blocking undo-toast.
+                            let demoted = impact.demoted_plastic.len();
+                            if demoted > 0 {
+                                toast.show(format!(
+                                    "{old:?}→{kind:?}: {demoted} plastic edge(s) demoted to fixed — Undo to restore"
+                                ));
+                            }
                         }
                         Err(e) => warn!("[rack] replace_kind error: {:?}", e),
                     }
@@ -1128,6 +1199,40 @@ fn pointer_interaction(
                 return; // moved/deleted out from under us
             }
             if moved {
+                // Drop on the trash slot → delete the neuron (its edges cascade away).
+                // egui owns the pointer over the trash button, so test the screen rect,
+                // not a grid cell (mirrors the rack-swatch path). §4.2.1 cascade → toast.
+                if let (Some(rs), Some(tr)) = (release_screen, rack.trash_rect) {
+                    if tr.contains(egui::pos2(rs.x, rs.y)) {
+                        if fixed.0.contains(src) {
+                            warn!("[trash] {:?} is a fixed I/O pin — not deletable (§4.2.2)", src);
+                        } else {
+                            history.record(&grid.0, &routes.0);
+                            let r = {
+                                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                                ops.remove_neuron(src)
+                            };
+                            match r {
+                                Ok(impact) => {
+                                    let n = impact.removed_edges.len();
+                                    if edit.selected == Some(Selection::Neuron(src)) {
+                                        edit.selected = None;
+                                    }
+                                    sim.recompile(&grid.0, &routes.0);
+                                    refresh_cost(&grid.0, &routes.0, &mut cost);
+                                    info!("[trash] deleted {:?} (+{} edge(s) cascaded)", src, n);
+                                    if n > 0 {
+                                        toast.show(format!(
+                                            "Deleted neuron + {n} edge(s) cascaded — Undo to restore"
+                                        ));
+                                    }
+                                }
+                                Err(e) => warn!("[trash] delete {:?} failed: {:?}", src, e),
+                            }
+                        }
+                        return;
+                    }
+                }
                 // body drag = move (model B, §4.2): relocate + GUIDED hand-redraw with the
                 // original params preserved (fix ①), all one undo unit (fix ③). Pins are
                 // immovable (§4.2.2④); free tissue needs the movability gate.
@@ -1802,20 +1907,12 @@ fn ui_file_bar(
             ui.separator();
             let can_undo = !history.undo.is_empty();
             let can_redo = !history.redo.is_empty();
-            if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked()
-                && let Some(prev) = history.undo.pop() {
-                    history.redo.push(capture(&grid.0, &routes.0));
-                    restore(&prev, &mut grid.0, &mut routes.0);
-                    sim.recompile(&grid.0, &routes.0);
-                    refresh_cost(&grid.0, &routes.0, &mut cost);
-                }
-            if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked()
-                && let Some(next) = history.redo.pop() {
-                    history.undo.push(capture(&grid.0, &routes.0));
-                    restore(&next, &mut grid.0, &mut routes.0);
-                    sim.recompile(&grid.0, &routes.0);
-                    refresh_cost(&grid.0, &routes.0, &mut cost);
-                }
+            if ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked() {
+                apply_undo(&mut history, &mut grid.0, &mut routes.0, &mut sim, &mut cost);
+            }
+            if ui.add_enabled(can_redo, egui::Button::new("Redo")).clicked() {
+                apply_redo(&mut history, &mut grid.0, &mut routes.0, &mut sim, &mut cost);
+            }
             ui.label(format!(
                 "undo {} · redo {}",
                 history.undo.len(),
@@ -1827,6 +1924,54 @@ fn ui_file_bar(
             }
         });
     });
+}
+
+// ── egui non-blocking undo-toast (§4.2.1) ─────────────────────────────────────
+
+/// Draw the transient undo-toast if one is showing, age it out, and run its Undo. A
+/// floating `Area` (NOT a modal) — it never captures input, so the build surface stays
+/// live underneath. Undo here shares `apply_undo` with the file bar.
+fn ui_toast(
+    mut contexts: EguiContexts,
+    time: Res<Time>,
+    mut toast: ResMut<Toast>,
+    mut history: ResMut<History>,
+    mut grid: ResMut<GridRes>,
+    mut routes: ResMut<RoutesRes>,
+    mut sim: ResMut<Sim>,
+    mut cost: ResMut<CostReadout>,
+) {
+    let Some(msg) = toast.message.clone() else {
+        return;
+    };
+    toast.ttl -= time.delta_secs();
+    if toast.ttl <= 0.0 {
+        toast.clear();
+        return;
+    }
+    let mut do_undo = false;
+    let mut dismiss = false;
+    egui::Area::new(egui::Id::new("undo_toast"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -48.0))
+        .show(contexts.ctx_mut(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(msg);
+                    if ui.button("Undo").clicked() {
+                        do_undo = true;
+                    }
+                    if ui.button("✕").clicked() {
+                        dismiss = true;
+                    }
+                });
+            });
+        });
+    if do_undo {
+        apply_undo(&mut history, &mut grid.0, &mut routes.0, &mut sim, &mut cost);
+        toast.clear();
+    } else if dismiss {
+        toast.clear();
+    }
 }
 
 // ── egui right panel: inspector ───────────────────────────────────────────────
