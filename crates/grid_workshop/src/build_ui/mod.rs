@@ -9,6 +9,7 @@
 
 pub mod fixture;
 pub mod hit_region;
+pub mod keymap;
 pub mod kind_policy;
 pub mod orientation;
 pub mod overlap;

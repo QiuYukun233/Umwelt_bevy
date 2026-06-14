@@ -15,12 +15,14 @@
 //! snapshot history — BOTH via one example-owned DTO replayed through EdgeOps, so
 //! no engine type needs serde/Clone derives ("后端别动").
 //!
-//! Keys:  Space play/pause · S step · R reset · Tab edit toggle · F fit
-//!        1-5 kind · E/P/C/X/K/M tool (Select/Place/Connect/Delete/Replace/Move)
-//!        [ ] layer down / up
+//! Keys (§5.1 finalized keymap — resolved by the pure `build_ui::keymap` table):
+//!   Space play/pause · S step · F fit · Esc cancel chain / clear selection
+//!   `[` `]` view layer −/+ (outside routing) — via single-step inside routing (parked)
+//!   1–3 rack swatch (inter+ / inter− / mod)
+//!   In a wire chain: R flip elbow · Backspace retract anchor.
+//!   Retired: Tab (no edit mode — 2D/3D same-screen), tool letters, R-as-reset (button).
 //!
-//! Edit-mode left-click (tools, see §5.2 spec): Select / Place / Connect / Delete /
-//!   Replace / Move. View-mode mouse: left-drag orbit, right-drag pan, scroll zoom.
+//! Modeless 2D left-click: rim = start wire · body = select/drag (move). 3D = read-only.
 
 use bevy::gizmos::config::GizmoConfigGroup;
 use bevy::input::mouse::{MouseMotion, MouseWheel};
@@ -32,6 +34,7 @@ use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::build_ui::hit_region::{hit_region, HitRegion, DEFAULT_INNER_FRAC};
+use grid_workshop::build_ui::keymap::{self, Key, KeyAction};
 use grid_workshop::build_ui::kind_policy::{swap_action, SwapAction};
 use grid_workshop::{
     CellContents, CellCoord, EdgeId, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathEndpoint,
@@ -610,59 +613,72 @@ fn handle_keys(
     routing: Res<Routing>,
     over: Res<InputOverride>,
 ) {
-    // (No Tab/edit-mode: the 2D surface is always editable; the 3D view is read-only.
-    //  Esc is handled in pointer_interaction: cancel a wire chain, else deselect.)
+    // Every key goes through the pure §5.1 table (`build_ui::keymap`) — one decision
+    // site, machine-tested, no per-system drift. This system executes only the GLOBAL
+    // actions; the routing-context actions (ElbowFlip / AnchorBack / Cancel) are owned
+    // by `pointer_interaction`, which holds the FSM. `Via` is parked (E1-step2): during
+    // routing `[`/`]` becomes a logged no-op here instead of drifting the view layer.
+    let routing_active = routing.fsm.is_routing();
+    for keycode in keys.get_just_pressed() {
+        let Some(key) = to_keymap_key(*keycode) else {
+            continue;
+        };
+        match keymap::resolve(key, routing_active) {
+            KeyAction::PlayPause => {
+                sim.playing = !sim.playing;
+                info!(
+                    "[Space] {} @ tick {}",
+                    if sim.playing { "play" } else { "pause" },
+                    sim.state.tick
+                );
+            }
+            KeyAction::Step => {
+                sim.step(&over.0);
+                info!("[S] step -> tick {}", sim.state.tick);
+            }
+            KeyAction::Fit => {
+                pending_fit.0 = true;
+                info!("[F] fit");
+            }
+            KeyAction::ViewLayer(d) => {
+                edit.layer += d;
+                pending_fit.0 = true; // new layer plane → reframe
+                info!("[{}] view layer = {}", if d > 0 { "]" } else { "[" }, edit.layer);
+            }
+            KeyAction::Via(d) => {
+                // Executor parked (E1-step2: via single-step + view-follows-head). A
+                // no-op beats today's wrong "view layer drifts mid-chain" (§5.1 类 2).
+                info!("[{}] via (parked) — no-op during routing", if d > 0 { "]" } else { "[" });
+            }
+            KeyAction::PickSwatch(kind) => {
+                edit.place_kind = kind;
+                info!("[1-3] swatch = {:?}", kind);
+            }
+            // Routing-context / unbound: owned elsewhere or no live binding here.
+            KeyAction::ElbowFlip
+            | KeyAction::AnchorBack
+            | KeyAction::Cancel
+            | KeyAction::None => {}
+        }
+    }
+}
 
-    // --- Sim controls (work in both modes) ---
-    if keys.just_pressed(KeyCode::Space) {
-        sim.playing = !sim.playing;
-        info!(
-            "[Space] {} @ tick {}",
-            if sim.playing { "play" } else { "pause" },
-            sim.state.tick
-        );
-    }
-    if keys.just_pressed(KeyCode::KeyS) {
-        sim.step(&over.0);
-        info!("[S] step -> tick {}", sim.state.tick);
-    }
-    // R resets the sim ONLY when not mid-draw; during a routing chain R is the elbow
-    // flip (owned by routing_interaction). (Phase E finalizes reset → button-only.)
-    if keys.just_pressed(KeyCode::KeyR) && !routing.fsm.is_routing() {
-        sim.reset();
-        info!("[R] reset -> tick {}", sim.state.tick);
-    }
-
-    // --- Rack swatch quick-pick (free tissue only; §5.1 keymap 1–3) ---
-    if keys.just_pressed(KeyCode::Digit1) {
-        edit.place_kind = NeuronKind::InterExc;
-        info!("[1] swatch = inter+ (InterExc)");
-    }
-    if keys.just_pressed(KeyCode::Digit2) {
-        edit.place_kind = NeuronKind::InterInh;
-        info!("[2] swatch = inter- (InterInh)");
-    }
-    if keys.just_pressed(KeyCode::Digit3) {
-        edit.place_kind = NeuronKind::Modulator;
-        info!("[3] swatch = mod (Modulator)");
-    }
-
-    if keys.just_pressed(KeyCode::BracketRight) {
-        edit.layer += 1;
-        pending_fit.0 = true; // new layer plane → reframe
-        info!("[]] layer = {}", edit.layer);
-    }
-    if keys.just_pressed(KeyCode::BracketLeft) {
-        edit.layer -= 1;
-        pending_fit.0 = true;
-        info!("[[] layer = {}", edit.layer);
-    }
-
-    // --- Fit: frame the camera on the content ---
-    if keys.just_pressed(KeyCode::KeyF) {
-        pending_fit.0 = true;
-        info!("[F] fit");
-    }
+/// Map a Bevy `KeyCode` to the §5.1 keymap's `Key`, or `None` for any unbound key.
+fn to_keymap_key(code: KeyCode) -> Option<Key> {
+    Some(match code {
+        KeyCode::Space => Key::Space,
+        KeyCode::KeyS => Key::S,
+        KeyCode::KeyF => Key::F,
+        KeyCode::Escape => Key::Esc,
+        KeyCode::BracketLeft => Key::BracketLeft,
+        KeyCode::BracketRight => Key::BracketRight,
+        KeyCode::KeyR => Key::R,
+        KeyCode::Backspace => Key::Backspace,
+        KeyCode::Digit1 => Key::Digit1,
+        KeyCode::Digit2 => Key::Digit2,
+        KeyCode::Digit3 => Key::Digit3,
+        _ => return None,
+    })
 }
 
 /// Split the window into the 2D (left) and 3D (right) viewports each frame, by the
