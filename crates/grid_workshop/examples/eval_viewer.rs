@@ -1839,18 +1839,39 @@ fn ui_inspector(
     mut sim: ResMut<Sim>,
     mut cost: ResMut<CostReadout>,
     mut history: ResMut<History>,
+    fixed: Res<FixedPins>,
 ) {
+    // §5.3: empty selection → inspector collapses to 0, returning the space to the 2D
+    // build surface. We simply don't draw the panel when nothing is selected.
+    if edit.selected.is_none() {
+        return;
+    }
     egui::SidePanel::right("inspector").show(contexts.ctx_mut(), |ui| {
         ui.heading("Inspector");
         match edit.selected {
-            None => {
-                ui.label("(Select tool: click a neuron or a wire)");
-            }
+            None => {} // unreachable (early-returned above); keep the arm exhaustive.
             Some(Selection::Neuron(coord)) => {
                 match grid.0.get(coord) {
+                    CellContents::Neuron(k) if fixed.0.contains(coord) => {
+                        // §5.3: fixed I/O terminal → read-only hardware identity, no fields.
+                        ui.label(format!("Fixed I/O pin · {:?}", k));
+                        let channel = grid_workshop::build_ui::fixture::pin_channel(coord)
+                            .unwrap_or("(unknown channel)");
+                        ui.label(format!("channel: {channel}"));
+                        ui.label(format!("coord: layer {} x {} y {}", coord.layer, coord.x, coord.y));
+                        ui.separator();
+                        ui.label("hardware-bound · not movable / not deletable · no params");
+                    }
                     CellContents::Neuron(k) => {
+                        // §5.3: free-tissue neuron → kind / movability / incident edges.
                         ui.label(format!("Neuron {:?}", k));
                         ui.label(format!("coord: layer {} x {} y {}", coord.layer, coord.x, coord.y));
+                        let incident = routes.0.edges_at_endpoint(coord).len();
+                        ui.label(format!("incident edges: {incident}"));
+                        match movability_reason(&routes.0, coord) {
+                            None => ui.label("movable ✓"),
+                            Some(reason) => ui.label(format!("not movable — {reason}")),
+                        };
                         ui.separator();
                         ui.label("read-only params (engine defaults):");
                         let (tau, g_rebound) = default_display_params(k);

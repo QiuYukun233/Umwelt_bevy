@@ -39,6 +39,16 @@ pub fn whole_ant_pins() -> Vec<FixedPin> {
     ]
 }
 
+/// The hardware channel a fixed pin is bound to, if `coord` holds one (e.g.
+/// `"antL_chemA"`). `None` for any non-pin cell. The inspector shows this as a fixed
+/// pin's read-only identity (§5.3: "固定 I/O 端子选中 → 只读身份, 无可改字段").
+pub fn pin_channel(coord: CellCoord) -> Option<&'static str> {
+    whole_ant_pins()
+        .into_iter()
+        .find(|p| p.coord == coord)
+        .map(|p| p.channel)
+}
+
 /// The set of coords occupied by fixed pins — the front-end consults this to make
 /// pins non-deletable / non-movable / reject-drop (§4.2.2).
 #[derive(Debug, Clone, Default)]
@@ -85,6 +95,15 @@ mod tests {
         coords.dedup();
         assert_eq!(coords.len(), 20, "no two pins share a cell");
         assert!(pins.iter().all(|p| !p.channel.is_empty()), "every pin names its hardware channel");
+    }
+
+    #[test]
+    fn pin_channel_names_a_pin_and_is_none_off_pin() {
+        // a known sensor pin and a known motor pin resolve to their channel labels…
+        assert_eq!(pin_channel(CellCoord::new(0, 0, 0)), Some("antL_chemA"));
+        assert_eq!(pin_channel(CellCoord::new(0, 16, 5)), Some("mandible"));
+        // …a cell with no fixed pin is None (free tissue / empty).
+        assert_eq!(pin_channel(CellCoord::new(0, 8, 8)), None);
     }
 
     #[test]
