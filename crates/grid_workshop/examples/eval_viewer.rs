@@ -754,10 +754,24 @@ fn layout_viewports(
         return;
     };
     let (w, h) = (window.physical_width(), window.physical_height());
-    if w == 0 || h == 0 {
+    // Degenerate surface (minimized / mid-resize): the render target can drop to ~1x1
+    // for a frame while a stale, full-size viewport scissor is still set — wgpu rejects
+    // an out-of-bounds scissor and hard-panics. Below 2px on either axis, clear both
+    // viewports so the cameras fall back to the full (tiny) target until the window
+    // recovers. This also sidesteps the `clamp(1, w-1)` panic when `w == 1`.
+    if w < 2 || h < 2 {
+        if let Ok(mut cam) = twod.get_single_mut() {
+            cam.viewport = None;
+        }
+        if let Ok(mut cam) = threed.get_single_mut() {
+            cam.viewport = None;
+        }
         return;
     }
-    let sx = ((w as f32 * split.frac) as u32).clamp(1, w.saturating_sub(1));
+    // Defensive clamp (drag_divider already bounds frac): keep both halves ≥ 1px so
+    // neither viewport size can reach zero.
+    let frac = split.frac.clamp(0.01, 0.99);
+    let sx = ((w as f32 * frac) as u32).clamp(1, w - 1);
     if let Ok(mut cam) = twod.get_single_mut() {
         cam.viewport = Some(Viewport {
             physical_position: UVec2::new(0, 0),
