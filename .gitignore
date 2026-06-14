@@ -4,3 +4,6 @@
 .idea/
 .vscode/
 eval_viewer_save.json
+
+boot_err.log
+boot_out.log

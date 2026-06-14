@@ -1,8 +1,0 @@
-[2m2026-06-14T17:15:45.152177Z[0m [32m INFO[0m [2mbevy_render::renderer[0m[2m:[0m AdapterInfo { name: "NVIDIA GeForce RTX 5070 Ti", vendor: 4318, device: 11269, device_type: DiscreteGpu, driver: "NVIDIA", driver_info: "596.49", backend: Vulkan }
-[2m2026-06-14T17:15:45.480446Z[0m [32m INFO[0m [2mbevy_winit::system[0m[2m:[0m Creating new window "App" (0v1#4294967296)
-[2m2026-06-14T17:15:45.517079Z[0m [32m INFO[0m [2meval_viewer[0m[2m:[0m eval_viewer ready (2D|3D same-screen §1, MODELESS §2). Keys: Space play/pause | S step | F fit | [ ] layer | 1/2/3 swatch.
-LEFT = 2D build surface (always editable): neuron RIM press = start a wire (click-chain: click empties to anchor, R flip, Backspace retract, Esc cancel, click a target neuron/pin to finish).
-Neuron BODY: click = select, drag = move. Drag a rack swatch onto the grid = place / swap; drop a neuron on trash = delete.
-RIGHT = 3D read-only cube (orbit/zoom there). Drag the middle divider to resize. 2D mouse: right-drag pan, scroll zoom.
-egui bar: Save/Load (rough json) · Undo/Redo · Fit.
-COST volume=1300 um3  membrane=1570 um2  static=2041 pJ/s
