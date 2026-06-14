@@ -1124,6 +1124,18 @@ fn pointer_interaction(
     let release_cell = cursor_cell(&windows, &cam_q, edit.layer, sf);
     let release_screen = cursor_screen(&windows);
 
+    // ── §5.2 move = ONE undo unit: seal the guided-redraw seam. Between redraw items the
+    //    FSM is Idle (not routing), so a stray release here (rack drop / trash / a NEW
+    //    body-move) would either split the move's single snapshot or overwrite the pending
+    //    redraw_queue. While a queue is pending, the only valid actions are continue-redraw
+    //    (rim-grab, handled in the press branch) and Esc-abandon (handled at the top); block
+    //    every other mutating gesture.
+    if !routing.redraw_queue.is_empty() {
+        rack.armed = None; // discard any swatch grabbed mid-redraw
+        warn!("[move] finish the guided redraw (rim-press the next source) or Esc to abandon");
+        return;
+    }
+
     // ── 2a. Rack swatch drop. egui captures the pointer for the whole swatch drag, so
     //        `over_egui` stays true — resolve on release by the armed flag, not the gate.
     if let Some(kind) = rack.armed.take() {
