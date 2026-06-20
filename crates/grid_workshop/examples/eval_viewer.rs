@@ -594,6 +594,7 @@ fn main() {
                 draw_cursor_cell,
                 draw_selection,
                 draw_wire_source,
+                draw_move_ghost,
             ),
         )
         // egui panels run before the world pick AND before edit_pan_zoom, so the
@@ -1736,6 +1737,42 @@ fn draw_wire_source(routing: Res<Routing>, mut gizmos: Gizmos) {
     if let Some(&src) = routing.fsm.chain().first() {
         cell_box(&mut gizmos, src, CELL_PITCH * 0.5, COL_WIRE_SRC);
     }
+}
+
+const COL_GHOST_ORIGIN: Color = Color::srgba(0.60, 0.60, 0.60, 0.30); // 虚影起点标记
+
+/// 按住可移神经元本体拖动时:半透明该-kind 方块跟随解析格(吸格),源格留淡灰标记。
+/// 不可移件(固定针脚 / movability 闸)不出虚影(改由拒绝 toast 接)。每帧重算,无 resource。
+fn draw_move_ghost(
+    pointer: Res<Pointer>,
+    edit: Res<EditState>,
+    grid: Res<GridRes>,
+    routes: Res<RoutesRes>,
+    fixed: Res<FixedPins>,
+    mut gizmos: Gizmos,
+) {
+    let Some(press) = pointer.press else {
+        return;
+    };
+    let PressTarget::Body(src) = press.target else {
+        return;
+    };
+    if fixed.0.contains(src) || movability_reason(&routes.0, src).is_some() {
+        return; // 不可移 → 无虚影
+    }
+    let Some(dest) = edit.cursor_cell else {
+        return;
+    };
+    if dest == src {
+        return; // 还在源格 = 可能只是 click-select,先不出虚影
+    }
+    let CellContents::Neuron(kind) = grid.0.get(src) else {
+        return;
+    };
+    let base = kind_color_bevy(kind).to_srgba();
+    let ghost = Color::srgba(base.red, base.green, base.blue, 0.40);
+    cell_box(&mut gizmos, src, CELL_PITCH * 0.5, COL_GHOST_ORIGIN); // 源格淡灰起点
+    cell_box(&mut gizmos, dest, CELL_PITCH * 0.5 * DEFAULT_INNER_FRAC, ghost); // 跟手虚影
 }
 
 /// body/rim split — an inner body square + the cell-edge rim outline — so the otherwise
