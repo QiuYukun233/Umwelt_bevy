@@ -955,7 +955,7 @@ fn edit_pan_zoom(
     if pan_delta != Vec2::ZERO {
         let window_h = windows.iter().next().map(|w| w.height()).unwrap_or(720.0);
         let k = *viewport_height / window_h.max(1.0);
-        tf.translation.x -= pan_delta.x * k;
+        tf.translation.x += pan_delta.x * k;
         tf.translation.z += pan_delta.y * k;
     }
 }
