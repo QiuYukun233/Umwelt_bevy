@@ -1270,8 +1270,10 @@ fn pointer_interaction(
                 // immovable (§4.2.2④); free tissue needs the movability gate.
                 if fixed.0.contains(src) {
                     warn!("[move] {:?} is a fixed I/O pin — connectable, not movable", src);
+                    toast.show("Fixed pin — connectable, not movable");
                 } else if let Some(reason) = movability_reason(&routes.0, src) {
                     warn!("[move] {:?} not movable: {}", src, reason);
+                    toast.show(format!("Not movable: {reason} — delete & rebuild"));
                 } else if let Some(dest) = release_cell {
                     let dest_free = matches!(grid.0.get(dest), CellContents::Empty)
                         && routes.0.edge_at_wire_cell(dest).is_none();
