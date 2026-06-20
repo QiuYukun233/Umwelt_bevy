@@ -1728,33 +1728,37 @@ fn draw_selection(edit: Res<EditState>, routes: Res<RoutesRes>, mut gizmos: Gizm
 /// invisible boundary is visible ON HOVER ONLY (the rest state stays clean on the 20-pin
 /// fixture). A fixed pin's rim is tinted blue to read "connectable, not movable"; free
 /// tissue is warm. Edit mode only.
-fn draw_hover(edit: Res<EditState>, fixed: Res<FixedPins>, mut gizmos: Gizmos) {
+fn draw_hover(
+    edit: Res<EditState>,
+    fixed: Res<FixedPins>,
+    windows: Query<&Window>,
+    cam_q: Query<(&Camera, &GlobalTransform), With<TwoDCamera>>,
+    split: Res<Split>,
+    mut gizmos: Gizmos,
+) {
     let Some(cell) = edit.hover else {
         return;
     };
-    let c = cell.to_world();
-    let y = c.y;
     let body = CELL_PITCH * 0.5 * DEFAULT_INNER_FRAC; // body half-extent (world)
     let edge = CELL_PITCH * 0.5;
-    let square = |g: &mut Gizmos, half: f32, color: Color| {
-        g.linestrip(
-            [
-                Vec3::new(c.x - half, y, c.z - half),
-                Vec3::new(c.x + half, y, c.z - half),
-                Vec3::new(c.x + half, y, c.z + half),
-                Vec3::new(c.x - half, y, c.z + half),
-                Vec3::new(c.x - half, y, c.z - half),
-            ],
-            color,
-        )
-    };
-    let rim_color = if fixed.0.contains(cell) {
+    // 光标落 body 还是 rim:亮所在区、淡另一区(按下前就知道这一 press 会移动还是拉线)。
+    let in_body = cursor_cell_frac(&windows, &cam_q, edit.layer, split.frac)
+        .filter(|(hc, _)| *hc == cell)
+        .map(|(_, frac)| hit_region(frac.x, frac.y, DEFAULT_INNER_FRAC) == HitRegion::Body)
+        .unwrap_or(false);
+    let rim_base = if fixed.0.contains(cell) {
         Color::srgb(0.45, 0.70, 1.0) // pin: connectable, not movable
     } else {
         Color::srgb(1.0, 0.92, 0.45) // free tissue
     };
-    square(&mut gizmos, body, Color::srgba(0.92, 0.92, 0.96, 0.55)); // inner body
-    square(&mut gizmos, edge, rim_color); // outer rim
+    let dim = |col: Color| {
+        let s = col.to_srgba();
+        Color::srgba(s.red, s.green, s.blue, 0.25)
+    };
+    let body_col = Color::srgba(0.92, 0.92, 0.96, if in_body { 0.85 } else { 0.25 });
+    let rim_col = if in_body { dim(rim_base) } else { rim_base };
+    cell_box(&mut gizmos, cell, body, body_col); // 内 body 方块
+    cell_box(&mut gizmos, cell, edge, rim_col); // 外 rim 环
 }
 
 // ── Lattice gizmo ─────────────────────────────────────────────────────────────
