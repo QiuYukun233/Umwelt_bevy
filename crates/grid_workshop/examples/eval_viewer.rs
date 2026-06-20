@@ -592,6 +592,7 @@ fn main() {
                 draw_live_route,
                 draw_overridden_sensors,
                 draw_cursor_cell,
+                draw_selection,
             ),
         )
         // egui panels run before the world pick AND before edit_pan_zoom, so the
@@ -1621,6 +1622,32 @@ fn ui_cursor_readout(mut contexts: EguiContexts, edit: Res<EditState>) {
             };
             ui.label(txt);
         });
+}
+
+const COL_SELECT: Color = Color::srgb(0.50, 1.00, 0.55); // B 选中
+
+/// 持久高亮当前选中的神经元(方框)或边(沿其棱),色 B,与解析格(A)/hover 区分。
+fn draw_selection(edit: Res<EditState>, routes: Res<RoutesRes>, mut gizmos: Gizmos) {
+    match edit.selected {
+        Some(Selection::Neuron(cell)) => {
+            cell_box(&mut gizmos, cell, CELL_PITCH * 0.5, COL_SELECT);
+        }
+        Some(Selection::Edge(eid)) => {
+            if let Some(edge) = routes.0.get(eid) {
+                let cells = edge.tree.cells();
+                if cells.len() >= 2 {
+                    let mut pts: Vec<Vec3> = Vec::with_capacity(cells.len() + 2);
+                    pts.push(cells[0].to_world());
+                    for c in cells {
+                        pts.push(cell_min_corner(*c));
+                    }
+                    pts.push(cells[cells.len() - 1].to_world());
+                    gizmos.linestrip(pts, COL_SELECT);
+                }
+            }
+        }
+        None => {}
+    }
 }
 
 /// body/rim split — an inner body square + the cell-edge rim outline — so the otherwise
