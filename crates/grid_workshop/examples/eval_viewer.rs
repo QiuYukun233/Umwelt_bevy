@@ -593,6 +593,7 @@ fn main() {
                 draw_overridden_sensors,
                 draw_cursor_cell,
                 draw_selection,
+                draw_wire_source,
             ),
         )
         // egui panels run before the world pick AND before edit_pan_zoom, so the
@@ -1721,6 +1722,19 @@ fn draw_selection(edit: Res<EditState>, routes: Res<RoutesRes>, mut gizmos: Gizm
             }
         }
         None => {}
+    }
+}
+
+const COL_WIRE_SRC: Color = Color::srgb(1.00, 0.45, 0.90); // C 拉线源
+
+/// routing 进行中,高亮拉线源神经元(chain[0]),色 C —— 与 move 虚影(③)区分,
+/// 一眼分清「我在连」vs「我在搬」。
+fn draw_wire_source(routing: Res<Routing>, mut gizmos: Gizmos) {
+    if !routing.fsm.is_routing() {
+        return;
+    }
+    if let Some(&src) = routing.fsm.chain().first() {
+        cell_box(&mut gizmos, src, CELL_PITCH * 0.5, COL_WIRE_SRC);
     }
 }
 
