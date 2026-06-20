@@ -612,6 +612,7 @@ fn main() {
                 .before(pointer_interaction)
                 .before(edit_pan_zoom),
         )
+        .add_systems(Update, handle_delete_key)
         .run();
 }
 
@@ -1587,6 +1588,77 @@ fn draw_neuron_outlines(grid: Res<GridRes>, mut gizmos: Gizmos) {
 }
 
 /// §8-A hover hint (hitbox A rider ①): when the cursor is over a neuron, reveal the
+/// `Delete` 删当前选中件:神经元(级联 + toast)/边(remove_edge);固定针脚拒删。
+/// routing 进行中或重画队列未空时不动(那些状态有各自的 Esc/Backspace)。
+#[allow(clippy::too_many_arguments)]
+fn handle_delete_key(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut contexts: EguiContexts,
+    routing: Res<Routing>,
+    fixed: Res<FixedPins>,
+    mut edit: ResMut<EditState>,
+    mut grid: ResMut<GridRes>,
+    mut routes: ResMut<RoutesRes>,
+    mut history: ResMut<History>,
+    mut sim: ResMut<Sim>,
+    mut cost: ResMut<CostReadout>,
+    mut toast: ResMut<Toast>,
+) {
+    if !keys.just_pressed(KeyCode::Delete) {
+        return;
+    }
+    if contexts.ctx_mut().wants_keyboard_input() {
+        return;
+    }
+    if routing.fsm.is_routing() || !routing.redraw_queue.is_empty() {
+        return;
+    }
+    let Some(sel) = edit.selected else {
+        return;
+    };
+    match sel {
+        Selection::Neuron(cell) => {
+            if fixed.0.contains(cell) {
+                toast.show("Fixed pin — connectable, not deletable");
+                return;
+            }
+            history.record(&grid.0, &routes.0);
+            let r = {
+                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                ops.remove_neuron(cell)
+            };
+            match r {
+                Ok(impact) => {
+                    let n = impact.removed_edges.len();
+                    edit.selected = None;
+                    sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
+                    info!("[delete] {:?} (+{} edge(s) cascaded)", cell, n);
+                    if n > 0 {
+                        toast.show(format!(
+                            "Deleted neuron + {n} edge(s) cascaded — Undo to restore"
+                        ));
+                    }
+                }
+                Err(e) => warn!("[delete] {:?} failed: {:?}", cell, e),
+            }
+        }
+        Selection::Edge(eid) => {
+            history.record(&grid.0, &routes.0);
+            let removed = {
+                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                ops.remove_edge(eid)
+            };
+            if removed.is_some() {
+                edit.selected = None;
+                sim.recompile(&grid.0, &routes.0);
+                refresh_cost(&grid.0, &routes.0, &mut cost);
+                info!("[delete] edge {:?}", eid);
+            }
+        }
+    }
+}
+
 /// 在 `cell` 所在层平面上画一个轴对齐方框轮廓,半边长 `half`(世界单位)。
 /// 解析格 / 选中 / 虚影起点等高光共用(DRY)。
 fn cell_box(gizmos: &mut Gizmos, cell: CellCoord, half: f32, color: Color) {
