@@ -120,6 +120,7 @@ struct EditState {
     place_kind: NeuronKind,
     selected: Option<Selection>,
     hover: Option<CellCoord>,
+    cursor_cell: Option<CellCoord>, // 解析格(未过滤,over-egui/3D 时 None);喂高光 + 读数
 }
 
 impl Default for EditState {
@@ -129,6 +130,7 @@ impl Default for EditState {
             place_kind: NeuronKind::InterExc, // rack holds free tissue only (exc/inh/mod)
             selected: None,
             hover: None,
+            cursor_cell: None,
         }
     }
 }
@@ -589,6 +591,7 @@ fn main() {
                 draw_hover,
                 draw_live_route,
                 draw_overridden_sensors,
+                draw_cursor_cell,
             ),
         )
         // egui panels run before the world pick AND before edit_pan_zoom, so the
@@ -603,6 +606,7 @@ fn main() {
                 ui_input_override,
                 ui_waveform,
                 ui_toast,
+                ui_cursor_readout,
             )
                 .before(pointer_interaction)
                 .before(edit_pan_zoom),
@@ -999,12 +1003,13 @@ fn pointer_interaction(
     // (Divider-drag frames are skipped via the `not_dragging_divider` run condition.)
 
     // Hover (drives draw_hover's rim hint): the neuron under the cursor on the 2D side.
-    edit.hover = if over_egui {
+    let resolved = if over_egui {
         None
     } else {
         cursor_cell(&windows, &cam_q, edit.layer, sf)
-            .filter(|&c| matches!(grid.0.get(c), CellContents::Neuron(_)))
     };
+    edit.cursor_cell = resolved;
+    edit.hover = resolved.filter(|&c| matches!(grid.0.get(c), CellContents::Neuron(_)));
 
     // Move-redraw abandon: Esc clears the remaining guided-redraw queue. The move stays
     // ONE undo unit (Undo restores the whole pre-move circuit), so abandoning mid-queue
@@ -1579,6 +1584,45 @@ fn draw_neuron_outlines(grid: Res<GridRes>, mut gizmos: Gizmos) {
 }
 
 /// §8-A hover hint (hitbox A rider ①): when the cursor is over a neuron, reveal the
+/// 在 `cell` 所在层平面上画一个轴对齐方框轮廓,半边长 `half`(世界单位)。
+/// 解析格 / 选中 / 虚影起点等高光共用(DRY)。
+fn cell_box(gizmos: &mut Gizmos, cell: CellCoord, half: f32, color: Color) {
+    let c = cell.to_world();
+    gizmos.linestrip(
+        [
+            Vec3::new(c.x - half, c.y, c.z - half),
+            Vec3::new(c.x + half, c.y, c.z - half),
+            Vec3::new(c.x + half, c.y, c.z + half),
+            Vec3::new(c.x - half, c.y, c.z + half),
+            Vec3::new(c.x - half, c.y, c.z - half),
+        ],
+        color,
+    );
+}
+
+// 反馈层占位配色(留 playtest 调,spec §6);各色定义在其首个使用 task,避免未用 warning。
+const COL_CURSOR: Color = Color::srgba(0.35, 0.90, 1.00, 0.90); // A 解析格
+
+/// 高亮光标当前解析到的格子(空 / 占用都画)——让 picking 可见,HiDPI 偏移当场暴露。
+fn draw_cursor_cell(edit: Res<EditState>, mut gizmos: Gizmos) {
+    if let Some(cell) = edit.cursor_cell {
+        cell_box(&mut gizmos, cell, CELL_PITCH * 0.5, COL_CURSOR);
+    }
+}
+
+/// 左下角小读数:光标解析格坐标。HiDPI 验收时对照「光标在哪格 vs 读数说哪格」。
+fn ui_cursor_readout(mut contexts: EguiContexts, edit: Res<EditState>) {
+    egui::Area::new(egui::Id::new("cursor_readout"))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(8.0, -8.0))
+        .show(contexts.ctx_mut(), |ui| {
+            let txt = match edit.cursor_cell {
+                Some(c) => format!("cell: L{} ({}, {})", c.layer, c.x, c.y),
+                None => "cell: —".to_string(),
+            };
+            ui.label(txt);
+        });
+}
+
 /// body/rim split — an inner body square + the cell-edge rim outline — so the otherwise
 /// invisible boundary is visible ON HOVER ONLY (the rest state stays clean on the 20-pin
 /// fixture). A fixed pin's rim is tinted blue to read "connectable, not movable"; free
