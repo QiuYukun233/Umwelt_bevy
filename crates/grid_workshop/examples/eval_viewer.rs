@@ -29,6 +29,7 @@ use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
 use bevy::reflect::Reflect;
 use bevy::render::camera::{ScalingMode, Viewport};
+use bevy::window::PrimaryWindow;
 use bevy_egui::{egui, EguiContexts, EguiPlugin};
 use bevy_panorbit_camera::{PanOrbitCamera, PanOrbitCameraPlugin};
 use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
@@ -396,6 +397,41 @@ fn apply_undo(
     true
 }
 
+/// `Ctrl+Z` = undo, `Ctrl+Shift+Z` or `Ctrl+Y` = redo. Sits OUTSIDE `keymap` because
+/// §5.1 owns single-key bindings and `Key` has no modifier dimension — adding chord
+/// support would mean a wider refactor than this drift-bug fix warrants. Both branches
+/// route through the shared `apply_undo`/`apply_redo` helpers so the file-bar buttons,
+/// the undo-toast, and the keyboard stay one code path. Gated off while a wire chain
+/// is in progress to avoid undoing the grid/routes underneath a live routing FSM
+/// (Esc the chain first, then undo).
+fn handle_undo_redo(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut history: ResMut<History>,
+    mut grid: ResMut<GridRes>,
+    mut routes: ResMut<RoutesRes>,
+    mut sim: ResMut<Sim>,
+    mut cost: ResMut<CostReadout>,
+    routing: Res<Routing>,
+) {
+    if routing.fsm.is_routing() {
+        return;
+    }
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    if !ctrl {
+        return;
+    }
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if keys.just_pressed(KeyCode::KeyZ) {
+        if shift {
+            apply_redo(&mut history, &mut grid.0, &mut routes.0, &mut sim, &mut cost);
+        } else {
+            apply_undo(&mut history, &mut grid.0, &mut routes.0, &mut sim, &mut cost);
+        }
+    } else if keys.just_pressed(KeyCode::KeyY) {
+        apply_redo(&mut history, &mut grid.0, &mut routes.0, &mut sim, &mut cost);
+    }
+}
+
 /// Redo: the mirror of [`apply_undo`].
 fn apply_redo(
     history: &mut History,
@@ -563,7 +599,7 @@ fn main() {
         .init_resource::<History>()
         .init_resource::<Toast>()
         .init_resource::<PendingFit>()
-        .add_systems(Startup, (build_scene, spawn_cameras_and_light, configure_gizmos))
+        .add_systems(Startup, (build_scene, spawn_cameras_and_light, configure_gizmos, apply_scale_override))
         // Both cameras live at once (no mode): frame content, split the window into the
         // 2D|3D viewports, gate orbit input to the 3D side, drive the 2D pan/zoom.
         .add_systems(
@@ -615,6 +651,7 @@ fn main() {
                 .before(edit_pan_zoom),
         )
         .add_systems(Update, handle_delete_key)
+        .add_systems(Update, handle_undo_redo)
         .run();
 }
 
@@ -663,6 +700,21 @@ fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: Re
 fn configure_gizmos(mut store: ResMut<GizmoConfigStore>) {
     store.config_mut::<DefaultGizmoConfigGroup>().0.line_width = 1.5; // lattice/outlines/hover
     store.config_mut::<WireGizmos>().0.line_width = 4.0; // committed struts + live preview
+}
+
+/// Dev-only: force a fake window scale factor via `UMWELT_SCALE_OVERRIDE` env var
+/// (e.g. `UMWELT_SCALE_OVERRIDE=1.5`). Use to exercise the HiDPI picking code path
+/// without changing Windows display scaling. Unset = system default, unchanged.
+fn apply_scale_override(mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+    let Ok(val) = std::env::var("UMWELT_SCALE_OVERRIDE") else { return };
+    let Ok(sf) = val.parse::<f32>() else {
+        warn!("[scale-override] UMWELT_SCALE_OVERRIDE={val:?} not a number — ignored");
+        return;
+    };
+    if let Ok(mut window) = windows.get_single_mut() {
+        window.resolution.set_scale_factor_override(Some(sf));
+        info!("[scale-override] forced scale_factor = {sf}");
+    }
 }
 
 fn refresh_cost(grid: &grid_workshop::Grid, routes: &grid_workshop::Routes, cost: &mut CostReadout) {
