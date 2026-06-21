@@ -1661,18 +1661,13 @@ fn handle_delete_key(
     }
 }
 
-/// 在 `cell` 所在层平面上画一个轴对齐方框轮廓,半边长 `half`(世界单位)。
-/// 解析格 / 选中 / 虚影起点等高光共用(DRY)。
+/// 在 `cell` 处画一个轴对齐**立体**线框,半边长 `half`(世界单位)。
+/// 用 `gizmos.cuboid`(像 `draw_neuron_outlines`)而非平面 linestrip:平面框会被
+/// 神经元的实体 mesh 在俯视下遮挡(占用格上看不见);立体框边缘凸出 mesh,可见。
+/// 解析格 / 选中 / hover / 拉线源 / 虚影等高光共用(DRY)。
 fn cell_box(gizmos: &mut Gizmos, cell: CellCoord, half: f32, color: Color) {
-    let c = cell.to_world();
-    gizmos.linestrip(
-        [
-            Vec3::new(c.x - half, c.y, c.z - half),
-            Vec3::new(c.x + half, c.y, c.z - half),
-            Vec3::new(c.x + half, c.y, c.z + half),
-            Vec3::new(c.x - half, c.y, c.z + half),
-            Vec3::new(c.x - half, c.y, c.z - half),
-        ],
+    gizmos.cuboid(
+        Transform::from_translation(cell.to_world()).with_scale(Vec3::splat(half * 2.0)),
         color,
     );
 }
