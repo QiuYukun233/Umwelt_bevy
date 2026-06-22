@@ -42,6 +42,7 @@ use grid_workshop::build_ui::viewer::state::{
     movability_reason, DividerDrag, EditState, EdgeParams, FixedPins, PendingFit, Pointer,
     Press, PressTarget, RedrawItem, RouteContext, Routing, Selection, Split, DRAG_PX,
 };
+use grid_workshop::build_ui::viewer::toast::Toast;
 use grid_workshop::{
     CellContents, CellCoord, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathTree, Routes,
     RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
@@ -159,27 +160,6 @@ struct TwoDCamera;
 /// The right read-only 3D orbit camera.
 #[derive(Component)]
 struct ThreeDCamera;
-
-/// A transient, NON-BLOCKING notification (§4.2.1): an edit with connected consequences
-/// (cascade-delete tearing N edges, mod→non-mod kind demotion dropping plastic edges)
-/// pops one of these — never a modal confirm. Carries an Undo affordance and ages out on
-/// a timer. View/test state: never enters the undo stack (§5.2).
-#[derive(Resource, Default)]
-struct Toast {
-    message: Option<String>,
-    ttl: f32,
-}
-impl Toast {
-    const SHOW_SECS: f32 = 6.0;
-    fn show(&mut self, msg: impl Into<String>) {
-        self.message = Some(msg.into());
-        self.ttl = Self::SHOW_SECS;
-    }
-    fn clear(&mut self) {
-        self.message = None;
-        self.ttl = 0.0;
-    }
-}
 
 /// Undo one circuit edit: pop the latest snapshot, push the current state to redo, and
 /// resync sim + cost. Returns false if the undo stack was empty. Shared by the file bar
