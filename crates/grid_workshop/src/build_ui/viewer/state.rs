@@ -94,7 +94,7 @@ pub enum RouteContext {
 }
 
 /// Mirrors `place_edge`'s tail args so a route can be committed with non-default params.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EdgeParams {
     pub d: f32,
     pub weight: f32,
@@ -110,6 +110,7 @@ impl EdgeParams {
 
 /// One edge the player must hand-redraw after a move; `from`/`to` are the endpoints
 /// (the moved end already swapped to the destination), `params` the original edge's.
+#[derive(Debug, Clone, PartialEq)]
 pub struct RedrawItem {
     pub from: CellCoord,
     pub to: CellCoord,

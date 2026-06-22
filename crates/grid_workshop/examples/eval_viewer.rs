@@ -40,7 +40,7 @@ use grid_workshop::build_ui::kind_policy::{swap_action, SwapAction};
 use grid_workshop::build_ui::viewer::history::{capture, restore, History, SavedCircuit};
 use grid_workshop::build_ui::viewer::state::{
     movability_reason, DividerDrag, EditState, EdgeParams, FixedPins, PendingFit, Pointer,
-    Press, PressTarget, RedrawItem, RouteContext, Routing, Selection, Split, DRAG_PX,
+    Press, PressTarget, RouteContext, Routing, Selection, Split, DRAG_PX,
 };
 use grid_workshop::build_ui::viewer::toast::Toast;
 use grid_workshop::{
@@ -962,13 +962,15 @@ fn pointer_interaction(
     };
     match press.target {
         PressTarget::Body(src) => {
+            use grid_workshop::build_ui::viewer::input::pointer::gestures::{try_move, MoveOutcome};
+
             if !matches!(grid.0.get(src), CellContents::Neuron(_)) {
                 return; // moved/deleted out from under us
             }
             if moved {
-                // Drop on the trash slot → delete the neuron (its edges cascade away).
-                // egui owns the pointer over the trash button, so test the screen rect,
-                // not a grid cell (mirrors the rack-swatch path). §4.2.1 cascade → toast.
+                // (a) Body drag onto trash slot → cascade delete. egui owns the pointer over
+                //     the trash button, so test the screen rect, not a grid cell (mirrors
+                //     the rack-swatch path). §4.2.1 cascade → toast.
                 if let (Some(rs), Some(tr)) = (release_screen, rack.trash_rect) {
                     if tr.contains(egui::pos2(rs.x, rs.y)) {
                         if fixed.0.contains(src) {
@@ -1000,99 +1002,73 @@ fn pointer_interaction(
                         return;
                     }
                 }
-                // body drag = move (model B, §4.2): relocate + GUIDED hand-redraw with the
-                // original params preserved (fix ①), all one undo unit (fix ③). Pins are
-                // immovable (§4.2.2④); free tissue needs the movability gate.
-                if fixed.0.contains(src) {
+            }
+
+            // (b) Body click (no drag) or body drag onto the 2D grid → classify via try_move.
+            let outcome = try_move(moved, src, release_cell, &grid.0, &routes.0, &fixed.0);
+            match outcome {
+                MoveOutcome::Click => {
+                    edit.selected = Some(Selection::Neuron(src));
+                    info!("[select] neuron {:?}", src);
+                }
+                MoveOutcome::OffGrid => warn!("[move] dropped off-grid — move cancelled"),
+                MoveOutcome::RejectedPin => {
                     warn!("[move] {:?} is a fixed I/O pin — connectable, not movable", src);
                     toast.show("Fixed pin — connectable, not movable");
-                } else if let Some(reason) = movability_reason(&routes.0, src) {
+                }
+                MoveOutcome::RejectedNotNeuron => {
+                    // Guarded above; defensive.
+                }
+                MoveOutcome::NoopSameCell => {
+                    // dropped on itself — match original behavior (no-op, no log)
+                }
+                MoveOutcome::RejectedDestOccupied { dest } => {
+                    warn!("[move] destination {:?} not free — drop on an empty cell", dest);
+                }
+                MoveOutcome::RejectedDestWireOccupied { dest } => {
+                    warn!("[move] destination {:?} not free — drop on an empty cell", dest);
+                }
+                MoveOutcome::RejectedMovability { reason } => {
                     warn!("[move] {:?} not movable: {}", src, reason);
                     toast.show(format!("Not movable: {reason} — delete & rebuild"));
-                } else if let Some(dest) = release_cell {
-                    let dest_free = matches!(grid.0.get(dest), CellContents::Empty)
-                        && routes.0.edge_at_wire_cell(dest).is_none();
-                    let CellContents::Neuron(kind) = grid.0.get(src) else {
-                        return;
-                    };
-                    if dest == src {
-                        // dropped on itself — no move
-                    } else if !dest_free {
-                        warn!("[move] destination {:?} not free — drop on an empty cell", dest);
-                    } else {
-                        // (a) Capture ORIGINAL params per incident edge (fix ①), with the
-                        // moved end swapped to `dest`. A movable neuron has only single-leaf
-                        // non-plastic edges, so plastic/mod are false/None today — we carry
-                        // them anyway so the seam stays correct if movability loosens.
-                        let mut items: Vec<RedrawItem> = Vec::new();
-                        for &eid in routes.0.edges_at_endpoint(src) {
-                            let edge = routes.0.get(eid).expect("endpoint edge exists");
-                            let root = edge.tree.root();
-                            let leaf = edge.tree.leaves().next().expect("movable => single leaf").1;
-                            let src_is_root = root == src;
-                            let other = if src_is_root { leaf } else { root };
-                            let (from, to) = if src_is_root { (dest, other) } else { (other, dest) };
-                            items.push(RedrawItem {
-                                from,
-                                to,
-                                params: EdgeParams {
-                                    d: edge.thickness_d,
-                                    weight: edge.weight,
-                                    plastic: edge.plastic,
-                                    mod_source: edge.mod_source,
-                                },
-                            });
-                        }
-                        // (b) Open the compound undo unit (fix ③): one snapshot for the
-                        // whole move; suppress per-finish records while the queue drains.
-                        history.record(&grid.0, &routes.0);
-                        routing.suppress_record = true;
-                        // (c) Relocate (its edges cascade away).
-                        let mut relocate_err: Option<String> = None;
-                        {
-                            let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                            if let Err(e) = ops.remove_neuron(src) {
-                                relocate_err = Some(format!("remove: {e:?}"));
-                            } else if let Err(e) = ops.place_neuron(dest, kind) {
-                                relocate_err = Some(format!("place: {e:?}"));
-                            }
-                        }
-                        if let Some(msg) = relocate_err {
-                            warn!("[move] relocate {:?}→{:?} failed: {}", src, dest, msg);
-                            routing.suppress_record = false;
-                            return;
-                        }
-                        sim.recompile(&grid.0, &routes.0);
-                        refresh_cost(&grid.0, &routes.0, &mut cost);
-                        // (d) Load the guided-redraw queue + arm the first edge's params.
-                        let n = items.len();
-                        routing.redraw_queue = items;
-                        let first = routing
-                            .redraw_queue
-                            .first()
-                            .map(|it| (it.params.clone(), it.from, it.to));
-                        match first {
-                            Some((p, ff, ft)) => {
-                                routing.context = RouteContext::MoveRedraw(p);
-                                info!(
-                                    "[move] {:?}→{:?}; redraw {} edge(s) by hand — first {:?}→{:?} (rim-press to draw, Esc to abandon)",
-                                    src, dest, n, ff, ft
-                                );
-                            }
-                            None => {
-                                // (e) No edges → close the unit immediately.
-                                routing.suppress_record = false;
-                                routing.context = RouteContext::Fresh;
-                                info!("[move] {:?}→{:?} (no edges) — one undo unit", src, dest);
-                            }
+                }
+                MoveOutcome::Relocate { src, dest, kind, items } => {
+                    history.record(&grid.0, &routes.0);
+                    routing.suppress_record = true;
+                    let mut relocate_err: Option<String> = None;
+                    {
+                        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                        if let Err(e) = ops.remove_neuron(src) {
+                            relocate_err = Some(format!("remove: {e:?}"));
+                        } else if let Err(e) = ops.place_neuron(dest, kind) {
+                            relocate_err = Some(format!("place: {e:?}"));
                         }
                     }
-                } else {
-                    warn!("[move] dropped off-grid — move cancelled");
+                    if let Some(msg) = relocate_err {
+                        warn!("[move] relocate {:?}→{:?} failed: {}", src, dest, msg);
+                        routing.suppress_record = false;
+                        return;
+                    }
+                    sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
+                    let n = items.len();
+                    routing.redraw_queue = items;
+                    let first = routing.redraw_queue.first().map(|it| (it.params.clone(), it.from, it.to));
+                    match first {
+                        Some((p, ff, ft)) => {
+                            routing.context = RouteContext::MoveRedraw(p);
+                            info!(
+                                "[move] {:?}→{:?}; redraw {} edge(s) by hand — first {:?}→{:?} (rim-press to draw, Esc to abandon)",
+                                src, dest, n, ff, ft
+                            );
+                        }
+                        None => {
+                            routing.suppress_record = false;
+                            routing.context = RouteContext::Fresh;
+                            info!("[move] {:?}→{:?} (no edges) — one undo unit", src, dest);
+                        }
+                    }
                 }
-            } else {
-                edit.selected = Some(Selection::Neuron(src));
-                info!("[select] neuron {:?}", src);
             }
         }
         PressTarget::Edge(eid) => {
