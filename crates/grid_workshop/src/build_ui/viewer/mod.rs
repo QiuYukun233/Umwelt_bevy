@@ -3,5 +3,6 @@
 //! yet (that's PR2 once `Sim`/`CostReadout` can migrate too).
 
 pub mod history;
+pub mod inspector_state;
 pub mod state;
 pub mod toast;
