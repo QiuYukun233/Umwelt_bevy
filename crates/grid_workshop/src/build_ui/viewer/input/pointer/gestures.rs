@@ -56,7 +56,6 @@ pub fn try_move(
     if !moved {
         return MoveOutcome::Click;
     }
-    let Some(dest) = dest else { return MoveOutcome::OffGrid; };
     if fixed.contains(src) {
         return MoveOutcome::RejectedPin;
     }
@@ -64,6 +63,10 @@ pub fn try_move(
         CellContents::Neuron(k) => k,
         _ => return MoveOutcome::RejectedNotNeuron,
     };
+    if let Some(reason) = movability_reason(routes, src) {
+        return MoveOutcome::RejectedMovability { reason };
+    }
+    let Some(dest) = dest else { return MoveOutcome::OffGrid; };
     if dest == src {
         return MoveOutcome::NoopSameCell;
     }
@@ -72,9 +75,6 @@ pub fn try_move(
     }
     if routes.edge_at_wire_cell(dest).is_some() {
         return MoveOutcome::RejectedDestWireOccupied { dest };
-    }
-    if let Some(reason) = movability_reason(routes, src) {
-        return MoveOutcome::RejectedMovability { reason };
     }
     let mut items: Vec<RedrawItem> = Vec::new();
     for &eid in routes.edges_at_endpoint(src) {
