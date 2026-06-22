@@ -36,12 +36,16 @@ use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::build_ui::hit_region::{hit_region, HitRegion, DEFAULT_INNER_FRAC};
 use grid_workshop::build_ui::keymap::{self, Key, KeyAction};
-use grid_workshop::build_ui::kind_policy::{swap_action, SwapAction};
-use grid_workshop::{
-    CellContents, CellCoord, EdgeId, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathEndpoint,
-    PathTree, Routes, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
+use grid_workshop::build_ui::viewer::history::{capture, restore, History, SavedCircuit};
+use grid_workshop::build_ui::viewer::state::{
+    movability_reason, DividerDrag, EditState, EdgeParams, FixedPins, PendingFit, Pointer,
+    Press, PressTarget, RouteContext, Routing, Selection, Split, DRAG_PX,
 };
-use serde::{Deserialize, Serialize};
+use grid_workshop::build_ui::viewer::toast::Toast;
+use grid_workshop::{
+    CellContents, CellCoord, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathTree, Routes,
+    RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
+};
 
 // ── Gizmo config groups ───────────────────────────────────────────────────────
 
@@ -105,37 +109,6 @@ struct NodeHistory {
 
 // ── Edit state ────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Selection {
-    Neuron(CellCoord),
-    Edge(EdgeId),
-}
-
-/// Modeless edit state (§2: no `Tool` enum, no edit/view mode — interaction is always
-/// on the 2D surface; the 3D view is read-only). `place_kind` is the active rack
-/// swatch; `hover` is the neuron the cursor is over (for the §8-A rim hover hint);
-/// `layer` is the 2D build plane.
-#[derive(Resource)]
-struct EditState {
-    layer: i32,
-    place_kind: NeuronKind,
-    selected: Option<Selection>,
-    hover: Option<CellCoord>,
-    cursor_cell: Option<CellCoord>, // 解析格(未过滤,over-egui/3D 时 None);喂高光 + 读数
-}
-
-impl Default for EditState {
-    fn default() -> Self {
-        Self {
-            layer: 0,
-            place_kind: NeuronKind::InterExc, // rack holds free tissue only (exc/inh/mod)
-            selected: None,
-            hover: None,
-            cursor_cell: None,
-        }
-    }
-}
-
 // ── Modeless pointer state (§2) ───────────────────────────────────────────────
 
 /// A picked-up rack swatch (drag in progress) + the trash slot's screen rect, so a
@@ -148,82 +121,7 @@ struct Rack {
     trash_rect: Option<egui::Rect>,
 }
 
-/// Left-press bookkeeping for click-vs-drag disambiguation on a neuron body / wire /
-/// empty cell. (Rim presses start a wire immediately and don't record here.)
-#[derive(Resource, Default)]
-struct Pointer {
-    press: Option<Press>,
-}
-
-#[derive(Clone, Copy)]
-struct Press {
-    screen: Vec2,
-    target: PressTarget,
-}
-
-#[derive(Clone, Copy)]
-enum PressTarget {
-    Body(CellCoord),
-    Edge(EdgeId),
-    Empty,
-}
-
-/// Click-vs-drag screen-distance threshold (logical px).
-const DRAG_PX: f32 = 6.0;
-
 // ── Routing resource (§3 ROUTING FSM driver state) ─────────────────────────────
-
-/// Live hand-draw routing state: the pure `RoutingFsm` plus the seams Phase D needs.
-/// In Phase C `context` is always `Fresh`, `suppress_record` is always false, and
-/// `redraw_queue` is empty — they exist so D3's move=relocate+hand-redraw can preserve
-/// the original edge params (fix ①) and commit the whole move as one undo unit (fix ③)
-/// without reshaping this resource later.
-#[derive(Resource, Default)]
-struct Routing {
-    fsm: grid_workshop::build_ui::routing_fsm::RoutingFsm,
-    /// Params a finished wire adopts: Fresh ⇒ defaults; MoveRedraw ⇒ the moved edge's
-    /// original params during a move's guided redraw (fix ①).
-    context: RouteContext,
-    /// True while a move's redraw queue drains, so per-finish `history.record` is
-    /// skipped — the whole move stays one compound undo unit (fix ③).
-    suppress_record: bool,
-    /// Edges torn by a move, awaiting hand-redraw (fix ①/③); the front item's params
-    /// are mirrored into `context`.
-    redraw_queue: Vec<RedrawItem>,
-}
-
-/// What params a finished route adopts. `Fresh` = a brand-new edge (FSM defaults);
-/// `MoveRedraw` = redrawing a relocated edge, carrying its ORIGINAL params so a moved
-/// plastic/weighted/mod edge is not silently degraded to a default edge (fix ①, §4.2).
-#[derive(Default)]
-enum RouteContext {
-    #[default]
-    Fresh,
-    MoveRedraw(EdgeParams),
-}
-
-/// Mirrors `place_edge`'s tail args so a route can be committed with non-default params.
-#[derive(Clone)]
-struct EdgeParams {
-    d: f32,
-    weight: f32,
-    plastic: bool,
-    mod_source: Option<PathEndpoint>,
-}
-
-impl EdgeParams {
-    fn fresh() -> Self {
-        Self { d: 1.0, weight: 1.0, plastic: false, mod_source: None }
-    }
-}
-
-/// One edge the player must hand-redraw after a move; `from`/`to` are the endpoints
-/// (the moved end already swapped to the destination), `params` the original edge's.
-struct RedrawItem {
-    from: CellCoord,
-    to: CellCoord,
-    params: EdgeParams,
-}
 
 // ── Cost readout resource ─────────────────────────────────────────────────────
 
@@ -232,29 +130,6 @@ struct CostReadout {
     volume_um3: f32,
     membrane_um2: f32,
     static_pj_s: f32,
-}
-
-/// Limited-move guard: a neuron is movable only when every incident edge is a
-/// simple single-leaf, non-plastic edge, and it is not a modulator bound by any
-/// plastic edge. Returns `Some(reason)` if NOT movable. (Fan-out trees, plastic
-/// edges, and mid-tree leaves need tree/plasticity-aware re-routing the
-/// single-target auto-router doesn't do — use Delete + rebuild for those.)
-fn movability_reason(routes: &grid_workshop::Routes, src: CellCoord) -> Option<String> {
-    for (_eid, edge) in routes.edges() {
-        if edge.mod_source.map(|m| m.coord()) == Some(src) {
-            return Some("it is a modulator bound by a plastic edge".into());
-        }
-    }
-    for &eid in routes.edges_at_endpoint(src) {
-        let edge = routes.get(eid).expect("endpoint edge must exist");
-        if edge.plastic {
-            return Some("it has a plastic edge".into());
-        }
-        if edge.tree.leaves().count() != 1 {
-            return Some("it has a fan-out (multi-leaf) edge".into());
-        }
-    }
-    None
 }
 
 // ── Color helpers ─────────────────────────────────────────────────────────────
@@ -284,98 +159,6 @@ struct TwoDCamera;
 /// The right read-only 3D orbit camera.
 #[derive(Component)]
 struct ThreeDCamera;
-
-/// Split fraction: the 2D viewport takes this fraction of the window width, the 3D
-/// viewport the rest (§5.3 — divider is draggable via `drag_divider`).
-#[derive(Resource)]
-struct Split {
-    frac: f32,
-}
-impl Default for Split {
-    fn default() -> Self {
-        Self { frac: 0.6 }
-    }
-}
-
-/// True while the user is dragging the 2D|3D divider (so `pointer_interaction` ignores
-/// that drag).
-#[derive(Resource, Default)]
-struct DividerDrag(bool);
-
-/// One-shot request to frame BOTH cameras on the current content (set by the Fit
-/// button, the `F` key, on load, on layer change). Consumed by `apply_fit`.
-#[derive(Resource, Default)]
-struct PendingFit(bool);
-
-// ── Save / undo DTO (example-owned; engine types get no serde derive) ──────────
-
-/// A rough, unversioned snapshot of the whole circuit as primitives. Used for BOTH
-/// the serde save file AND the undo/redo stacks. Restored by replaying through
-/// `EdgeOps`, so the renderer (an occupancy reconciler) and `Sim` resync for free
-/// and the load is validated by the same `place_*` path the tools use.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-struct SavedCircuit {
-    neurons: Vec<SavedNeuron>,
-    edges: Vec<SavedEdge>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-struct SavedNeuron {
-    layer: i32,
-    x: i32,
-    y: i32,
-    kind: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-struct SavedEdge {
-    /// Cell path as [layer, x, y] per cell.
-    path: Vec<[i32; 3]>,
-    d: f32,
-    weight: f32,
-    plastic: bool,
-    mod_source: Option<[i32; 3]>,
-}
-
-/// Snapshot history. Cheap (circuits are tens of cells); a full DTO per edit.
-#[derive(Resource, Default)]
-struct History {
-    undo: Vec<SavedCircuit>,
-    redo: Vec<SavedCircuit>,
-}
-
-impl History {
-    /// Record the pre-edit state. Call right before a mutation that should be
-    /// undoable; clears the redo stack (new branch).
-    fn record(&mut self, grid: &Grid, routes: &Routes) {
-        self.undo.push(capture(grid, routes));
-        self.redo.clear();
-        if self.undo.len() > 100 {
-            self.undo.remove(0); // bound memory; rough
-        }
-    }
-}
-
-/// A transient, NON-BLOCKING notification (§4.2.1): an edit with connected consequences
-/// (cascade-delete tearing N edges, mod→non-mod kind demotion dropping plastic edges)
-/// pops one of these — never a modal confirm. Carries an Undo affordance and ages out on
-/// a timer. View/test state: never enters the undo stack (§5.2).
-#[derive(Resource, Default)]
-struct Toast {
-    message: Option<String>,
-    ttl: f32,
-}
-impl Toast {
-    const SHOW_SECS: f32 = 6.0;
-    fn show(&mut self, msg: impl Into<String>) {
-        self.message = Some(msg.into());
-        self.ttl = Self::SHOW_SECS;
-    }
-    fn clear(&mut self) {
-        self.message = None;
-        self.ttl = 0.0;
-    }
-}
 
 /// Undo one circuit edit: pop the latest snapshot, push the current state to redo, and
 /// resync sim + cost. Returns false if the undo stack was empty. Shared by the file bar
@@ -451,105 +234,6 @@ fn apply_redo(
 }
 
 const SAVE_PATH: &str = "eval_viewer_save.json";
-
-fn kind_to_str(k: NeuronKind) -> &'static str {
-    match k {
-        NeuronKind::SensorOn => "sensor_on",
-        NeuronKind::InterExc => "inter_exc",
-        NeuronKind::InterInh => "inter_inh",
-        NeuronKind::Modulator => "modulator",
-        NeuronKind::Motor => "motor",
-    }
-}
-
-fn str_to_kind(s: &str) -> Option<NeuronKind> {
-    Some(match s {
-        "sensor_on" => NeuronKind::SensorOn,
-        "inter_exc" => NeuronKind::InterExc,
-        "inter_inh" => NeuronKind::InterInh,
-        "modulator" => NeuronKind::Modulator,
-        "motor" => NeuronKind::Motor,
-        _ => return None,
-    })
-}
-
-/// Snapshot the grid + routes into the primitive DTO.
-fn capture(grid: &Grid, routes: &Routes) -> SavedCircuit {
-    let neurons = grid
-        .occupied_cells()
-        .filter_map(|(c, ct)| match ct {
-            CellContents::Neuron(k) => Some(SavedNeuron {
-                layer: c.layer,
-                x: c.x,
-                y: c.y,
-                kind: kind_to_str(k).into(),
-            }),
-            _ => None,
-        })
-        .collect();
-    let edges = routes
-        .edges()
-        .map(|(_id, e)| SavedEdge {
-            path: e.tree.cells().iter().map(|c| [c.layer, c.x, c.y]).collect(),
-            d: e.thickness_d,
-            weight: e.weight,
-            plastic: e.plastic,
-            mod_source: e.mod_source.map(|m| {
-                let c = m.coord();
-                [c.layer, c.x, c.y]
-            }),
-        })
-        .collect();
-    SavedCircuit { neurons, edges }
-}
-
-/// Replace the live grid + routes with `saved`, replaying through `EdgeOps`. Removes
-/// all current neurons (cascades their edges), then re-places all neurons, then all
-/// edges. Order (neurons before edges) is required; HashMap order is harmless since
-/// a valid layout has non-contending cells.
-fn restore(saved: &SavedCircuit, grid: &mut Grid, routes: &mut Routes) {
-    let existing: Vec<CellCoord> = grid
-        .occupied_cells()
-        .filter_map(|(c, ct)| matches!(ct, CellContents::Neuron(_)).then_some(c))
-        .collect();
-    {
-        let mut ops = EdgeOps::new(grid, routes);
-        for c in existing {
-            let _ = ops.remove_neuron(c);
-        }
-    }
-    {
-        let mut ops = EdgeOps::new(grid, routes);
-        for n in &saved.neurons {
-            match str_to_kind(&n.kind) {
-                Some(kind) => {
-                    if let Err(e) = ops.place_neuron(CellCoord::new(n.layer, n.x, n.y), kind) {
-                        warn!("[restore] place_neuron {:?} failed: {:?}", n, e);
-                    }
-                }
-                None => warn!("[restore] unknown kind {:?}", n.kind),
-            }
-        }
-    }
-    {
-        let mut ops = EdgeOps::new(grid, routes);
-        for e in &saved.edges {
-            let cells: Vec<CellCoord> =
-                e.path.iter().map(|p| CellCoord::new(p[0], p[1], p[2])).collect();
-            match PathTree::from_path(cells) {
-                Ok(tree) => {
-                    let ms = e
-                        .mod_source
-                        .map(|m| PathEndpoint(CellCoord::new(m[0], m[1], m[2])));
-                    if let Err(err) = ops.place_edge(tree, e.d, e.weight, e.plastic, ms) {
-                        warn!("[restore] place_edge failed: {:?}", err);
-                    }
-                }
-                Err(err) => warn!("[restore] bad path {:?}: {:?}", e.path, err),
-            }
-        }
-    }
-}
 
 fn save_to_file(grid: &Grid, routes: &Routes) {
     let sc = capture(grid, routes);
@@ -656,11 +340,6 @@ fn main() {
 }
 
 // ── Scene setup ───────────────────────────────────────────────────────────────
-
-/// Coords occupied by fixed I/O pins — front-end consults this to make pins
-/// non-deletable / non-movable / reject-drop (§4.2.2). Populated by `build_scene`.
-#[derive(Resource)]
-struct FixedPins(grid_workshop::build_ui::fixture::FixedPinSet);
 
 fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: ResMut<RoutesRes>) {
     // Whole-ant integration fixture: 20 fixed I/O pins, no edges (the player wires
@@ -1213,60 +892,66 @@ fn pointer_interaction(
 
     // ── 2a. Rack swatch drop. egui captures the pointer for the whole swatch drag, so
     //        `over_egui` stays true — resolve on release by the armed flag, not the gate.
-    if let Some(kind) = rack.armed.take() {
+    if let Some(armed) = rack.armed.take() {
+        // (a) Trash-rect short-circuit — preserved verbatim from pre-PR1.
         if let (Some(rs), Some(tr)) = (release_screen, rack.trash_rect) {
             if tr.contains(egui::pos2(rs.x, rs.y)) {
                 info!("[rack] swatch on trash — nothing to delete");
                 return;
             }
         }
-        let Some(cell) = release_cell else {
-            return;
-        };
-        if let CellContents::Neuron(old) = grid.0.get(cell) {
-            match swap_action(old, kind, fixed.0.contains(cell)) {
-                SwapAction::RejectFixedPin => {
-                    warn!("[rack] {:?} is a fixed I/O pin — not overwritable", cell)
-                }
-                SwapAction::InPlace => {
-                    history.record(&grid.0, &routes.0);
-                    let r = {
-                        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                        ops.replace_kind(cell, kind)
-                    };
-                    match r {
-                        Ok(impact) => {
-                            info!("[rack] {:?} → {:?} @ {:?} (impact {:?})", old, kind, cell, impact);
-                            sim.recompile(&grid.0, &routes.0);
-                            refresh_cost(&grid.0, &routes.0, &mut cost);
-                            // §4.2.1: mod→non-mod demotes its dependent plastic edges to
-                            // fixed — a connected consequence → non-blocking undo-toast.
-                            let demoted = impact.demoted_plastic.len();
-                            if demoted > 0 {
-                                toast.show(format!(
-                                    "{old:?}→{kind:?}: {demoted} plastic edge(s) demoted to fixed — Undo to restore"
-                                ));
-                            }
-                        }
-                        Err(e) => warn!("[rack] replace_kind error: {:?}", e),
+        // (b) Pure classification → side-effect application.
+        use grid_workshop::build_ui::viewer::input::pointer::gestures::{try_rack_drop, RackDropOutcome};
+        let outcome = try_rack_drop(armed, release_cell, &grid.0, &routes.0, &fixed.0);
+        match outcome {
+            RackDropOutcome::OffGrid => return,
+            RackDropOutcome::RejectedFixedPin { dest } => {
+                warn!("[rack] {:?} is a fixed I/O pin — not overwritable", dest);
+            }
+            RackDropOutcome::OnWire { dest } => {
+                warn!("[rack] {:?} has a wire — can't place there", dest);
+            }
+            RackDropOutcome::PlaceFree { dest, kind } => {
+                history.record(&grid.0, &routes.0);
+                let r = {
+                    let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                    ops.place_neuron(dest, kind)
+                };
+                match r {
+                    Ok(_) => {
+                        info!("[rack] placed {:?} @ {:?}", kind, dest);
+                        sim.recompile(&grid.0, &routes.0);
+                        refresh_cost(&grid.0, &routes.0, &mut cost);
                     }
+                    Err(e) => warn!("[rack] place error @ {:?}: {:?}", dest, e),
                 }
             }
-        } else if routes.0.edge_at_wire_cell(cell).is_some() {
-            warn!("[rack] {:?} has a wire — can't place there", cell);
-        } else {
-            history.record(&grid.0, &routes.0);
-            let r = {
-                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                ops.place_neuron(cell, kind)
-            };
-            match r {
-                Ok(_) => {
-                    info!("[rack] placed {:?} @ {:?}", kind, cell);
-                    sim.recompile(&grid.0, &routes.0);
-                    refresh_cost(&grid.0, &routes.0, &mut cost);
+            RackDropOutcome::SwapInPlace { dest, from_kind: old, to_kind: kind } => {
+                // Match original eval_viewer.rs:1226-1254 verbatim: unconditionally
+                // record history + invoke replace_kind. Same-kind is idempotent at
+                // the engine level (replace_kind is a no-op for matching kinds);
+                // we keep the undo entry so user behavior is unchanged.
+                history.record(&grid.0, &routes.0);
+                let r = {
+                    let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                    ops.replace_kind(dest, kind)
+                };
+                match r {
+                    Ok(impact) => {
+                        info!("[rack] {:?} → {:?} @ {:?} (impact {:?})", old, kind, dest, impact);
+                        sim.recompile(&grid.0, &routes.0);
+                        refresh_cost(&grid.0, &routes.0, &mut cost);
+                        // §4.2.1: mod→non-mod demotes its dependent plastic edges to
+                        // fixed — a connected consequence → non-blocking undo-toast.
+                        let demoted = impact.demoted_plastic.len();
+                        if demoted > 0 {
+                            toast.show(format!(
+                                "{old:?}→{kind:?}: {demoted} plastic edge(s) demoted to fixed — Undo to restore"
+                            ));
+                        }
+                    }
+                    Err(e) => warn!("[rack] replace_kind error: {:?}", e),
                 }
-                Err(e) => warn!("[rack] place error @ {:?}: {:?}", cell, e),
             }
         }
         return;
@@ -1282,13 +967,15 @@ fn pointer_interaction(
     };
     match press.target {
         PressTarget::Body(src) => {
+            use grid_workshop::build_ui::viewer::input::pointer::gestures::{try_move, MoveOutcome};
+
             if !matches!(grid.0.get(src), CellContents::Neuron(_)) {
                 return; // moved/deleted out from under us
             }
             if moved {
-                // Drop on the trash slot → delete the neuron (its edges cascade away).
-                // egui owns the pointer over the trash button, so test the screen rect,
-                // not a grid cell (mirrors the rack-swatch path). §4.2.1 cascade → toast.
+                // (a) Body drag onto trash slot → cascade delete. egui owns the pointer over
+                //     the trash button, so test the screen rect, not a grid cell (mirrors
+                //     the rack-swatch path). §4.2.1 cascade → toast.
                 if let (Some(rs), Some(tr)) = (release_screen, rack.trash_rect) {
                     if tr.contains(egui::pos2(rs.x, rs.y)) {
                         if fixed.0.contains(src) {
@@ -1320,99 +1007,73 @@ fn pointer_interaction(
                         return;
                     }
                 }
-                // body drag = move (model B, §4.2): relocate + GUIDED hand-redraw with the
-                // original params preserved (fix ①), all one undo unit (fix ③). Pins are
-                // immovable (§4.2.2④); free tissue needs the movability gate.
-                if fixed.0.contains(src) {
+            }
+
+            // (b) Body click (no drag) or body drag onto the 2D grid → classify via try_move.
+            let outcome = try_move(moved, src, release_cell, &grid.0, &routes.0, &fixed.0);
+            match outcome {
+                MoveOutcome::Click => {
+                    edit.selected = Some(Selection::Neuron(src));
+                    info!("[select] neuron {:?}", src);
+                }
+                MoveOutcome::OffGrid => warn!("[move] dropped off-grid — move cancelled"),
+                MoveOutcome::RejectedPin => {
                     warn!("[move] {:?} is a fixed I/O pin — connectable, not movable", src);
                     toast.show("Fixed pin — connectable, not movable");
-                } else if let Some(reason) = movability_reason(&routes.0, src) {
+                }
+                MoveOutcome::RejectedNotNeuron => {
+                    // Guarded above; defensive.
+                }
+                MoveOutcome::NoopSameCell => {
+                    // dropped on itself — match original behavior (no-op, no log)
+                }
+                MoveOutcome::RejectedDestOccupied { dest } => {
+                    warn!("[move] destination {:?} not free — drop on an empty cell", dest);
+                }
+                MoveOutcome::RejectedDestWireOccupied { dest } => {
+                    warn!("[move] destination {:?} not free — drop on an empty cell", dest);
+                }
+                MoveOutcome::RejectedMovability { reason } => {
                     warn!("[move] {:?} not movable: {}", src, reason);
                     toast.show(format!("Not movable: {reason} — delete & rebuild"));
-                } else if let Some(dest) = release_cell {
-                    let dest_free = matches!(grid.0.get(dest), CellContents::Empty)
-                        && routes.0.edge_at_wire_cell(dest).is_none();
-                    let CellContents::Neuron(kind) = grid.0.get(src) else {
-                        return;
-                    };
-                    if dest == src {
-                        // dropped on itself — no move
-                    } else if !dest_free {
-                        warn!("[move] destination {:?} not free — drop on an empty cell", dest);
-                    } else {
-                        // (a) Capture ORIGINAL params per incident edge (fix ①), with the
-                        // moved end swapped to `dest`. A movable neuron has only single-leaf
-                        // non-plastic edges, so plastic/mod are false/None today — we carry
-                        // them anyway so the seam stays correct if movability loosens.
-                        let mut items: Vec<RedrawItem> = Vec::new();
-                        for &eid in routes.0.edges_at_endpoint(src) {
-                            let edge = routes.0.get(eid).expect("endpoint edge exists");
-                            let root = edge.tree.root();
-                            let leaf = edge.tree.leaves().next().expect("movable => single leaf").1;
-                            let src_is_root = root == src;
-                            let other = if src_is_root { leaf } else { root };
-                            let (from, to) = if src_is_root { (dest, other) } else { (other, dest) };
-                            items.push(RedrawItem {
-                                from,
-                                to,
-                                params: EdgeParams {
-                                    d: edge.thickness_d,
-                                    weight: edge.weight,
-                                    plastic: edge.plastic,
-                                    mod_source: edge.mod_source,
-                                },
-                            });
-                        }
-                        // (b) Open the compound undo unit (fix ③): one snapshot for the
-                        // whole move; suppress per-finish records while the queue drains.
-                        history.record(&grid.0, &routes.0);
-                        routing.suppress_record = true;
-                        // (c) Relocate (its edges cascade away).
-                        let mut relocate_err: Option<String> = None;
-                        {
-                            let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                            if let Err(e) = ops.remove_neuron(src) {
-                                relocate_err = Some(format!("remove: {e:?}"));
-                            } else if let Err(e) = ops.place_neuron(dest, kind) {
-                                relocate_err = Some(format!("place: {e:?}"));
-                            }
-                        }
-                        if let Some(msg) = relocate_err {
-                            warn!("[move] relocate {:?}→{:?} failed: {}", src, dest, msg);
-                            routing.suppress_record = false;
-                            return;
-                        }
-                        sim.recompile(&grid.0, &routes.0);
-                        refresh_cost(&grid.0, &routes.0, &mut cost);
-                        // (d) Load the guided-redraw queue + arm the first edge's params.
-                        let n = items.len();
-                        routing.redraw_queue = items;
-                        let first = routing
-                            .redraw_queue
-                            .first()
-                            .map(|it| (it.params.clone(), it.from, it.to));
-                        match first {
-                            Some((p, ff, ft)) => {
-                                routing.context = RouteContext::MoveRedraw(p);
-                                info!(
-                                    "[move] {:?}→{:?}; redraw {} edge(s) by hand — first {:?}→{:?} (rim-press to draw, Esc to abandon)",
-                                    src, dest, n, ff, ft
-                                );
-                            }
-                            None => {
-                                // (e) No edges → close the unit immediately.
-                                routing.suppress_record = false;
-                                routing.context = RouteContext::Fresh;
-                                info!("[move] {:?}→{:?} (no edges) — one undo unit", src, dest);
-                            }
+                }
+                MoveOutcome::Relocate { src, dest, kind, items } => {
+                    history.record(&grid.0, &routes.0);
+                    routing.suppress_record = true;
+                    let mut relocate_err: Option<String> = None;
+                    {
+                        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                        if let Err(e) = ops.remove_neuron(src) {
+                            relocate_err = Some(format!("remove: {e:?}"));
+                        } else if let Err(e) = ops.place_neuron(dest, kind) {
+                            relocate_err = Some(format!("place: {e:?}"));
                         }
                     }
-                } else {
-                    warn!("[move] dropped off-grid — move cancelled");
+                    if let Some(msg) = relocate_err {
+                        warn!("[move] relocate {:?}→{:?} failed: {}", src, dest, msg);
+                        routing.suppress_record = false;
+                        return;
+                    }
+                    sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
+                    let n = items.len();
+                    routing.redraw_queue = items;
+                    let first = routing.redraw_queue.first().map(|it| (it.params.clone(), it.from, it.to));
+                    match first {
+                        Some((p, ff, ft)) => {
+                            routing.context = RouteContext::MoveRedraw(p);
+                            info!(
+                                "[move] {:?}→{:?}; redraw {} edge(s) by hand — first {:?}→{:?} (rim-press to draw, Esc to abandon)",
+                                src, dest, n, ff, ft
+                            );
+                        }
+                        None => {
+                            routing.suppress_record = false;
+                            routing.context = RouteContext::Fresh;
+                            info!("[move] {:?}→{:?} (no edges) — one undo unit", src, dest);
+                        }
+                    }
                 }
-            } else {
-                edit.selected = Some(Selection::Neuron(src));
-                info!("[select] neuron {:?}", src);
             }
         }
         PressTarget::Edge(eid) => {
@@ -1445,6 +1106,7 @@ fn cursor_cell_frac(
     layer: i32,
     split_frac: f32,
 ) -> Option<(CellCoord, Vec2)> {
+    use grid_workshop::build_ui::viewer::input::pointer::hit::intersect_layer_plane;
     let window = windows.get_single().ok()?;
     let cursor = window.cursor_position()?;
     if cursor.x >= window.width() * split_frac {
@@ -1452,20 +1114,7 @@ fn cursor_cell_frac(
     }
     let (camera, cam_transform) = cam_q.get_single().ok()?;
     let ray = camera.viewport_to_world(cam_transform, cursor).ok()?;
-    let plane_y = layer as f32 * LAYER_PITCH;
-    let dir = *ray.direction;
-    if dir.y.abs() < 1e-6 {
-        return None;
-    }
-    let t = (plane_y - ray.origin.y) / dir.y;
-    if t < 0.0 {
-        return None;
-    }
-    let p = ray.origin + dir * t;
-    let gx = p.x / CELL_PITCH;
-    let gy = p.z / CELL_PITCH;
-    let (cx, cy) = (gx.round(), gy.round());
-    Some((CellCoord::new(layer, cx as i32, cy as i32), Vec2::new(gx - cx, gy - cy)))
+    intersect_layer_plane(ray.origin, *ray.direction, layer)
 }
 
 /// Cell under the cursor on the current layer (snap only; drops the fraction).
@@ -1658,24 +1307,26 @@ fn handle_delete_key(
     mut cost: ResMut<CostReadout>,
     mut toast: ResMut<Toast>,
 ) {
+    use grid_workshop::build_ui::viewer::input::pointer::gestures::{try_delete, DeleteOutcome};
+
     if !keys.just_pressed(KeyCode::Delete) {
         return;
     }
     if contexts.ctx_mut().wants_keyboard_input() {
         return;
     }
-    if routing.fsm.is_routing() || !routing.redraw_queue.is_empty() {
-        return;
-    }
-    let Some(sel) = edit.selected else {
-        return;
-    };
-    match sel {
-        Selection::Neuron(cell) => {
-            if fixed.0.contains(cell) {
-                toast.show("Fixed pin — connectable, not deletable");
-                return;
-            }
+    let outcome = try_delete(
+        edit.selected,
+        routing.fsm.is_routing(),
+        !routing.redraw_queue.is_empty(),
+        &fixed.0,
+    );
+    match outcome {
+        DeleteOutcome::GatedByRouting | DeleteOutcome::NoSelection => {}
+        DeleteOutcome::RejectedFixedPin => {
+            toast.show("Fixed pin — connectable, not deletable");
+        }
+        DeleteOutcome::DeleteNeuron { cell } => {
             history.record(&grid.0, &routes.0);
             let r = {
                 let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
@@ -1697,7 +1348,7 @@ fn handle_delete_key(
                 Err(e) => warn!("[delete] {:?} failed: {:?}", cell, e),
             }
         }
-        Selection::Edge(eid) => {
+        DeleteOutcome::DeleteEdge { eid } => {
             history.record(&grid.0, &routes.0);
             let removed = {
                 let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
@@ -2259,112 +1910,81 @@ fn ui_inspector(
     mut history: ResMut<History>,
     fixed: Res<FixedPins>,
 ) {
-    // §5.3: empty selection → inspector collapses to 0, returning the space to the 2D
-    // build surface. We simply don't draw the panel when nothing is selected.
-    if edit.selected.is_none() {
+    use grid_workshop::build_ui::viewer::inspector_state::{
+        inspector_state, InspectorState, Movability,
+    };
+
+    let state = inspector_state(edit.selected, &grid.0, &routes.0, &fixed.0);
+    if matches!(state, InspectorState::Collapsed) {
         return;
     }
+
     egui::SidePanel::right("inspector").show(contexts.ctx_mut(), |ui| {
         ui.heading("Inspector");
-        match edit.selected {
-            None => {} // unreachable (early-returned above); keep the arm exhaustive.
-            Some(Selection::Neuron(coord)) => {
-                match grid.0.get(coord) {
-                    CellContents::Neuron(k) if fixed.0.contains(coord) => {
-                        // §5.3: fixed I/O terminal → read-only hardware identity, no fields.
-                        ui.label(format!("Fixed I/O pin · {:?}", k));
-                        let channel = grid_workshop::build_ui::fixture::pin_channel(coord)
-                            .unwrap_or("(unknown channel)");
-                        ui.label(format!("channel: {channel}"));
-                        ui.label(format!("coord: layer {} x {} y {}", coord.layer, coord.x, coord.y));
-                        ui.separator();
-                        ui.label("hardware-bound · not movable / not deletable · no params");
-                    }
-                    CellContents::Neuron(k) => {
-                        // §5.3: free-tissue neuron → kind / movability / incident edges.
-                        ui.label(format!("Neuron {:?}", k));
-                        ui.label(format!("coord: layer {} x {} y {}", coord.layer, coord.x, coord.y));
-                        let incident = routes.0.edges_at_endpoint(coord).len();
-                        ui.label(format!("incident edges: {incident}"));
-                        match movability_reason(&routes.0, coord) {
-                            None => ui.label("movable ✓"),
-                            Some(reason) => ui.label(format!("not movable — {reason}")),
-                        };
-                        ui.separator();
-                        ui.label("read-only params (engine defaults):");
-                        let (tau, g_rebound) = default_display_params(k);
-                        ui.label(format!("tau = {tau}"));
-                        ui.label(format!("g_rebound = {g_rebound}"));
-                        ui.label("(neuron-param authoring deferred to Tier-3)");
-                    }
-                    _ => {
-                        ui.label("neuron no longer exists");
-                        edit.selected = None;
-                    }
-                }
+        match state {
+            InspectorState::Collapsed => {}
+            InspectorState::NeuronGone => {
+                ui.label("neuron no longer exists");
+                edit.selected = None;
             }
-            Some(Selection::Edge(eid)) => {
-                // Extract everything displayed BEFORE any mutable set_* call so the
-                // immutable borrow of routes.0 ends (borrow-check requirement).
-                let info = routes
-                    .0
-                    .get(eid)
-                    .map(|e| (e.plastic, e.thickness_d, e.weight, e.mod_source));
-                match info {
-                    None => {
-                        ui.label("edge no longer exists");
-                        edit.selected = None;
-                    }
-                    Some((plastic, mut d, mut w, mod_source)) => {
-                        ui.label(format!("Edge {:?}", eid));
-                        let (w_lo, w_hi) = if plastic { (0.0, 1.0) } else { (0.1, 1.0) };
-                        let mut changed = false;
-                        // record() on drag_started → one undo entry per drag, not per frame.
-                        let resp_d = ui.add(egui::Slider::new(&mut d, 0.1..=5.0).text("d (um)"));
-                        if resp_d.drag_started() {
-                            history.record(&grid.0, &routes.0);
-                        }
-                        if resp_d.changed() {
-                            let _ = routes.0.set_edge_thickness(eid, d);
-                            changed = true;
-                        }
-                        let resp_w =
-                            ui.add(egui::Slider::new(&mut w, w_lo..=w_hi).text("weight"));
-                        if resp_w.drag_started() {
-                            history.record(&grid.0, &routes.0);
-                        }
-                        if resp_w.changed() {
-                            let _ = routes.0.set_edge_weight(eid, w);
-                            changed = true;
-                        }
-                        ui.separator();
-                        ui.label(format!("plastic: {plastic}  (read-only)"));
-                        ui.label(format!(
-                            "mod_source: {:?}  (read-only)",
-                            mod_source.map(|m| m.coord())
-                        ));
-                        if changed {
-                            sim.recompile(&grid.0, &routes.0);
-                            refresh_cost(&grid.0, &routes.0, &mut cost);
-                        }
-                    }
+            InspectorState::EdgeGone => {
+                ui.label("edge no longer exists");
+                edit.selected = None;
+            }
+            InspectorState::FixedPin { kind, channel, layer, x, y } => {
+                ui.label(format!("Fixed I/O pin · {:?}", kind));
+                ui.label(format!("channel: {channel}"));
+                ui.label(format!("coord: layer {} x {} y {}", layer, x, y));
+                ui.separator();
+                ui.label("hardware-bound · not movable / not deletable · no params");
+            }
+            InspectorState::FreeNeuron {
+                kind, layer, x, y, incident_edge_count, movability, tau, g_rebound,
+            } => {
+                ui.label(format!("Neuron {:?}", kind));
+                ui.label(format!("coord: layer {} x {} y {}", layer, x, y));
+                ui.label(format!("incident edges: {incident_edge_count}"));
+                match movability {
+                    Movability::Movable => ui.label("movable ✓"),
+                    Movability::Blocked(reason) => ui.label(format!("not movable — {reason}")),
+                };
+                ui.separator();
+                ui.label("read-only params (engine defaults):");
+                ui.label(format!("tau = {tau}"));
+                ui.label(format!("g_rebound = {g_rebound}"));
+                ui.label("(neuron-param authoring deferred to Tier-3)");
+            }
+            InspectorState::Edge { eid, plastic, thickness_d, weight, weight_lo, weight_hi, mod_source } => {
+                ui.label(format!("Edge {:?}", eid));
+                let mut d = thickness_d;
+                let mut w = weight;
+                let mut changed = false;
+                let resp_d = ui.add(egui::Slider::new(&mut d, 0.1..=5.0).text("d (um)"));
+                if resp_d.drag_started() {
+                    history.record(&grid.0, &routes.0);
+                }
+                if resp_d.changed() {
+                    let _ = routes.0.set_edge_thickness(eid, d);
+                    changed = true;
+                }
+                let resp_w = ui.add(egui::Slider::new(&mut w, weight_lo..=weight_hi).text("weight"));
+                if resp_w.drag_started() {
+                    history.record(&grid.0, &routes.0);
+                }
+                if resp_w.changed() {
+                    let _ = routes.0.set_edge_weight(eid, w);
+                    changed = true;
+                }
+                ui.separator();
+                ui.label(format!("plastic: {plastic}  (read-only)"));
+                ui.label(format!("mod_source: {:?}  (read-only)", mod_source.map(|m| m.coord())));
+                if changed {
+                    sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
                 }
             }
         }
     });
-}
-
-/// Display-only: the per-kind defaults `compile()` assigns (constants/eval.rs).
-fn default_display_params(kind: NeuronKind) -> (f32, f32) {
-    use grid_workshop::constants::eval as e;
-    let tau = match kind {
-        NeuronKind::SensorOn => e::DEFAULT_TAU_SENSOR,
-        NeuronKind::InterExc => e::DEFAULT_TAU_INTER_EXC,
-        NeuronKind::InterInh => e::DEFAULT_TAU_INTER_INH,
-        NeuronKind::Modulator => e::DEFAULT_TAU_MOD,
-        NeuronKind::Motor => e::DEFAULT_TAU_MOTOR,
-    };
-    (tau, e::DEFAULT_G_REBOUND)
 }
 
 // ── Camera + light ────────────────────────────────────────────────────────────
