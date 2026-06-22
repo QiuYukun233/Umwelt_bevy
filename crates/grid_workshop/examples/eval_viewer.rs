@@ -1125,6 +1125,7 @@ fn cursor_cell_frac(
     layer: i32,
     split_frac: f32,
 ) -> Option<(CellCoord, Vec2)> {
+    use grid_workshop::build_ui::viewer::input::pointer::hit::intersect_layer_plane;
     let window = windows.get_single().ok()?;
     let cursor = window.cursor_position()?;
     if cursor.x >= window.width() * split_frac {
@@ -1132,20 +1133,7 @@ fn cursor_cell_frac(
     }
     let (camera, cam_transform) = cam_q.get_single().ok()?;
     let ray = camera.viewport_to_world(cam_transform, cursor).ok()?;
-    let plane_y = layer as f32 * LAYER_PITCH;
-    let dir = *ray.direction;
-    if dir.y.abs() < 1e-6 {
-        return None;
-    }
-    let t = (plane_y - ray.origin.y) / dir.y;
-    if t < 0.0 {
-        return None;
-    }
-    let p = ray.origin + dir * t;
-    let gx = p.x / CELL_PITCH;
-    let gy = p.z / CELL_PITCH;
-    let (cx, cy) = (gx.round(), gy.round());
-    Some((CellCoord::new(layer, cx as i32, cy as i32), Vec2::new(gx - cx, gy - cy)))
+    intersect_layer_plane(ray.origin, *ray.direction, layer)
 }
 
 /// Cell under the cursor on the current layer (snap only; drops the fraction).
