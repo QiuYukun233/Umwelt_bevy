@@ -37,11 +37,11 @@ use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::build_ui::hit_region::{hit_region, HitRegion, DEFAULT_INNER_FRAC};
 use grid_workshop::build_ui::keymap::{self, Key, KeyAction};
 use grid_workshop::build_ui::kind_policy::{swap_action, SwapAction};
+use grid_workshop::build_ui::viewer::history::{capture, restore, History, SavedCircuit};
 use grid_workshop::build_ui::viewer::state::{
     movability_reason, DividerDrag, EditState, EdgeParams, FixedPins, PendingFit, Pointer,
     Press, PressTarget, RedrawItem, RouteContext, Routing, Selection, Split, DRAG_PX,
 };
-use grid_workshop::build_ui::viewer::history::{capture, restore, History, SavedCircuit};
 use grid_workshop::{
     CellContents, CellCoord, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathTree, Routes,
     RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,

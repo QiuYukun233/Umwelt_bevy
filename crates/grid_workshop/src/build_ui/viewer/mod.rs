@@ -2,5 +2,5 @@
 //! PR1 contains pure logic + tests only — no Bevy `Plugin` / `ViewerPluginGroup`
 //! yet (that's PR2 once `Sim`/`CostReadout` can migrate too).
 
-pub mod state;
 pub mod history;
+pub mod state;

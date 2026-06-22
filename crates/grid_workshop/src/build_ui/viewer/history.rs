@@ -4,6 +4,7 @@
 //! which haven't migrated yet). The data layer + capture/restore live here so they can be
 //! reused by harness tests in a future PR.
 
+use bevy::log::warn;
 use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
 
@@ -132,10 +133,10 @@ pub fn restore(saved: &SavedCircuit, grid: &mut Grid, routes: &mut Routes) {
             match str_to_kind(&n.kind) {
                 Some(kind) => {
                     if let Err(e) = ops.place_neuron(CellCoord::new(n.layer, n.x, n.y), kind) {
-                        bevy::log::warn!("[restore] place_neuron {:?} failed: {:?}", n, e);
+                        warn!("[restore] place_neuron {:?} failed: {:?}", n, e);
                     }
                 }
-                None => bevy::log::warn!("[restore] unknown kind {:?}", n.kind),
+                None => warn!("[restore] unknown kind {:?}", n.kind),
             }
         }
     }
@@ -150,10 +151,10 @@ pub fn restore(saved: &SavedCircuit, grid: &mut Grid, routes: &mut Routes) {
                         .mod_source
                         .map(|m| PathEndpoint(CellCoord::new(m[0], m[1], m[2])));
                     if let Err(err) = ops.place_edge(tree, e.d, e.weight, e.plastic, ms) {
-                        bevy::log::warn!("[restore] place_edge failed: {:?}", err);
+                        warn!("[restore] place_edge failed: {:?}", err);
                     }
                 }
-                Err(err) => bevy::log::warn!("[restore] bad path {:?}: {:?}", e.path, err),
+                Err(err) => warn!("[restore] bad path {:?}: {:?}", e.path, err),
             }
         }
     }
