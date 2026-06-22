@@ -14,3 +14,4 @@ pub mod kind_policy;
 pub mod orientation;
 pub mod overlap;
 pub mod routing_fsm;
+pub mod viewer;

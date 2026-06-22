@@ -37,8 +37,12 @@ use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::build_ui::hit_region::{hit_region, HitRegion, DEFAULT_INNER_FRAC};
 use grid_workshop::build_ui::keymap::{self, Key, KeyAction};
 use grid_workshop::build_ui::kind_policy::{swap_action, SwapAction};
+use grid_workshop::build_ui::viewer::state::{
+    movability_reason, DividerDrag, EditState, EdgeParams, FixedPins, PendingFit, Pointer,
+    Press, PressTarget, RedrawItem, RouteContext, Routing, Selection, Split, DRAG_PX,
+};
 use grid_workshop::{
-    CellContents, CellCoord, EdgeId, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathEndpoint,
+    CellContents, CellCoord, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathEndpoint,
     PathTree, Routes, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
 };
 use serde::{Deserialize, Serialize};
@@ -105,37 +109,6 @@ struct NodeHistory {
 
 // ── Edit state ────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Selection {
-    Neuron(CellCoord),
-    Edge(EdgeId),
-}
-
-/// Modeless edit state (§2: no `Tool` enum, no edit/view mode — interaction is always
-/// on the 2D surface; the 3D view is read-only). `place_kind` is the active rack
-/// swatch; `hover` is the neuron the cursor is over (for the §8-A rim hover hint);
-/// `layer` is the 2D build plane.
-#[derive(Resource)]
-struct EditState {
-    layer: i32,
-    place_kind: NeuronKind,
-    selected: Option<Selection>,
-    hover: Option<CellCoord>,
-    cursor_cell: Option<CellCoord>, // 解析格(未过滤,over-egui/3D 时 None);喂高光 + 读数
-}
-
-impl Default for EditState {
-    fn default() -> Self {
-        Self {
-            layer: 0,
-            place_kind: NeuronKind::InterExc, // rack holds free tissue only (exc/inh/mod)
-            selected: None,
-            hover: None,
-            cursor_cell: None,
-        }
-    }
-}
-
 // ── Modeless pointer state (§2) ───────────────────────────────────────────────
 
 /// A picked-up rack swatch (drag in progress) + the trash slot's screen rect, so a
@@ -148,82 +121,7 @@ struct Rack {
     trash_rect: Option<egui::Rect>,
 }
 
-/// Left-press bookkeeping for click-vs-drag disambiguation on a neuron body / wire /
-/// empty cell. (Rim presses start a wire immediately and don't record here.)
-#[derive(Resource, Default)]
-struct Pointer {
-    press: Option<Press>,
-}
-
-#[derive(Clone, Copy)]
-struct Press {
-    screen: Vec2,
-    target: PressTarget,
-}
-
-#[derive(Clone, Copy)]
-enum PressTarget {
-    Body(CellCoord),
-    Edge(EdgeId),
-    Empty,
-}
-
-/// Click-vs-drag screen-distance threshold (logical px).
-const DRAG_PX: f32 = 6.0;
-
 // ── Routing resource (§3 ROUTING FSM driver state) ─────────────────────────────
-
-/// Live hand-draw routing state: the pure `RoutingFsm` plus the seams Phase D needs.
-/// In Phase C `context` is always `Fresh`, `suppress_record` is always false, and
-/// `redraw_queue` is empty — they exist so D3's move=relocate+hand-redraw can preserve
-/// the original edge params (fix ①) and commit the whole move as one undo unit (fix ③)
-/// without reshaping this resource later.
-#[derive(Resource, Default)]
-struct Routing {
-    fsm: grid_workshop::build_ui::routing_fsm::RoutingFsm,
-    /// Params a finished wire adopts: Fresh ⇒ defaults; MoveRedraw ⇒ the moved edge's
-    /// original params during a move's guided redraw (fix ①).
-    context: RouteContext,
-    /// True while a move's redraw queue drains, so per-finish `history.record` is
-    /// skipped — the whole move stays one compound undo unit (fix ③).
-    suppress_record: bool,
-    /// Edges torn by a move, awaiting hand-redraw (fix ①/③); the front item's params
-    /// are mirrored into `context`.
-    redraw_queue: Vec<RedrawItem>,
-}
-
-/// What params a finished route adopts. `Fresh` = a brand-new edge (FSM defaults);
-/// `MoveRedraw` = redrawing a relocated edge, carrying its ORIGINAL params so a moved
-/// plastic/weighted/mod edge is not silently degraded to a default edge (fix ①, §4.2).
-#[derive(Default)]
-enum RouteContext {
-    #[default]
-    Fresh,
-    MoveRedraw(EdgeParams),
-}
-
-/// Mirrors `place_edge`'s tail args so a route can be committed with non-default params.
-#[derive(Clone)]
-struct EdgeParams {
-    d: f32,
-    weight: f32,
-    plastic: bool,
-    mod_source: Option<PathEndpoint>,
-}
-
-impl EdgeParams {
-    fn fresh() -> Self {
-        Self { d: 1.0, weight: 1.0, plastic: false, mod_source: None }
-    }
-}
-
-/// One edge the player must hand-redraw after a move; `from`/`to` are the endpoints
-/// (the moved end already swapped to the destination), `params` the original edge's.
-struct RedrawItem {
-    from: CellCoord,
-    to: CellCoord,
-    params: EdgeParams,
-}
 
 // ── Cost readout resource ─────────────────────────────────────────────────────
 
@@ -232,29 +130,6 @@ struct CostReadout {
     volume_um3: f32,
     membrane_um2: f32,
     static_pj_s: f32,
-}
-
-/// Limited-move guard: a neuron is movable only when every incident edge is a
-/// simple single-leaf, non-plastic edge, and it is not a modulator bound by any
-/// plastic edge. Returns `Some(reason)` if NOT movable. (Fan-out trees, plastic
-/// edges, and mid-tree leaves need tree/plasticity-aware re-routing the
-/// single-target auto-router doesn't do — use Delete + rebuild for those.)
-fn movability_reason(routes: &grid_workshop::Routes, src: CellCoord) -> Option<String> {
-    for (_eid, edge) in routes.edges() {
-        if edge.mod_source.map(|m| m.coord()) == Some(src) {
-            return Some("it is a modulator bound by a plastic edge".into());
-        }
-    }
-    for &eid in routes.edges_at_endpoint(src) {
-        let edge = routes.get(eid).expect("endpoint edge must exist");
-        if edge.plastic {
-            return Some("it has a plastic edge".into());
-        }
-        if edge.tree.leaves().count() != 1 {
-            return Some("it has a fan-out (multi-leaf) edge".into());
-        }
-    }
-    None
 }
 
 // ── Color helpers ─────────────────────────────────────────────────────────────
@@ -284,28 +159,6 @@ struct TwoDCamera;
 /// The right read-only 3D orbit camera.
 #[derive(Component)]
 struct ThreeDCamera;
-
-/// Split fraction: the 2D viewport takes this fraction of the window width, the 3D
-/// viewport the rest (§5.3 — divider is draggable via `drag_divider`).
-#[derive(Resource)]
-struct Split {
-    frac: f32,
-}
-impl Default for Split {
-    fn default() -> Self {
-        Self { frac: 0.6 }
-    }
-}
-
-/// True while the user is dragging the 2D|3D divider (so `pointer_interaction` ignores
-/// that drag).
-#[derive(Resource, Default)]
-struct DividerDrag(bool);
-
-/// One-shot request to frame BOTH cameras on the current content (set by the Fit
-/// button, the `F` key, on load, on layer change). Consumed by `apply_fit`.
-#[derive(Resource, Default)]
-struct PendingFit(bool);
 
 // ── Save / undo DTO (example-owned; engine types get no serde derive) ──────────
 
@@ -656,11 +509,6 @@ fn main() {
 }
 
 // ── Scene setup ───────────────────────────────────────────────────────────────
-
-/// Coords occupied by fixed I/O pins — front-end consults this to make pins
-/// non-deletable / non-movable / reject-drop (§4.2.2). Populated by `build_scene`.
-#[derive(Resource)]
-struct FixedPins(grid_workshop::build_ui::fixture::FixedPinSet);
 
 fn build_scene(mut commands: Commands, mut grid: ResMut<GridRes>, mut routes: ResMut<RoutesRes>) {
     // Whole-ant integration fixture: 20 fixed I/O pins, no edges (the player wires
