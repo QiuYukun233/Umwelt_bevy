@@ -1302,24 +1302,26 @@ fn handle_delete_key(
     mut cost: ResMut<CostReadout>,
     mut toast: ResMut<Toast>,
 ) {
+    use grid_workshop::build_ui::viewer::input::pointer::gestures::{try_delete, DeleteOutcome};
+
     if !keys.just_pressed(KeyCode::Delete) {
         return;
     }
     if contexts.ctx_mut().wants_keyboard_input() {
         return;
     }
-    if routing.fsm.is_routing() || !routing.redraw_queue.is_empty() {
-        return;
-    }
-    let Some(sel) = edit.selected else {
-        return;
-    };
-    match sel {
-        Selection::Neuron(cell) => {
-            if fixed.0.contains(cell) {
-                toast.show("Fixed pin — connectable, not deletable");
-                return;
-            }
+    let outcome = try_delete(
+        edit.selected,
+        routing.fsm.is_routing(),
+        !routing.redraw_queue.is_empty(),
+        &fixed.0,
+    );
+    match outcome {
+        DeleteOutcome::GatedByRouting | DeleteOutcome::NoSelection => {}
+        DeleteOutcome::RejectedFixedPin => {
+            toast.show("Fixed pin — connectable, not deletable");
+        }
+        DeleteOutcome::DeleteNeuron { cell } => {
             history.record(&grid.0, &routes.0);
             let r = {
                 let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
@@ -1341,7 +1343,7 @@ fn handle_delete_key(
                 Err(e) => warn!("[delete] {:?} failed: {:?}", cell, e),
             }
         }
-        Selection::Edge(eid) => {
+        DeleteOutcome::DeleteEdge { eid } => {
             history.record(&grid.0, &routes.0);
             let removed = {
                 let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);

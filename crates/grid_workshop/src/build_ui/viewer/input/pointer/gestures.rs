@@ -98,6 +98,49 @@ pub fn try_move(
     MoveOutcome::Relocate { src, dest, kind, items }
 }
 
+/// What the Delete key means in the current selection / mode state.
+/// Mirrors the original `handle_delete_key` (eval_viewer.rs pre-Task-8): no
+/// "neuron-gone" / "edge-gone" distinction — if the selection points at
+/// something that's not there anymore, the dispatcher just calls the real
+/// op (`EdgeOps::remove_neuron` / `Routes::remove_edge`) and logs its Err.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeleteOutcome {
+    /// Routing chain active or redraw queue draining — Delete is ignored.
+    GatedByRouting,
+    /// Nothing is selected.
+    NoSelection,
+    /// Selected cell is a fixed I/O pin — pop a reject toast.
+    RejectedFixedPin,
+    /// Delete this neuron (cascades its incident edges). If the neuron is gone,
+    /// the dispatcher's `remove_neuron` call will Err and warn — matches original.
+    DeleteNeuron { cell: CellCoord },
+    /// Delete this edge. If the edge is gone, `remove_edge` returns `None` — matches original.
+    DeleteEdge { eid: crate::EdgeId },
+}
+
+pub fn try_delete(
+    selection: Option<crate::build_ui::viewer::state::Selection>,
+    routing_active: bool,
+    redraw_queue_nonempty: bool,
+    fixed: &FixedPinSet,
+) -> DeleteOutcome {
+    if routing_active || redraw_queue_nonempty {
+        return DeleteOutcome::GatedByRouting;
+    }
+    use crate::build_ui::viewer::state::Selection;
+    match selection {
+        None => DeleteOutcome::NoSelection,
+        Some(Selection::Neuron(cell)) => {
+            if fixed.contains(cell) {
+                DeleteOutcome::RejectedFixedPin
+            } else {
+                DeleteOutcome::DeleteNeuron { cell }
+            }
+        }
+        Some(Selection::Edge(eid)) => DeleteOutcome::DeleteEdge { eid },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +323,55 @@ mod tests {
             }
             other => panic!("expected RejectedMovability, got {:?}", other),
         }
+    }
+
+    use crate::build_ui::viewer::state::Selection;
+
+    #[test]
+    fn delete_during_routing_is_gated() {
+        let (_g, _r, fx) = world();
+        assert_eq!(try_delete(None, true, false, &fx), DeleteOutcome::GatedByRouting);
+        assert_eq!(try_delete(None, false, true, &fx), DeleteOutcome::GatedByRouting);
+    }
+
+    #[test]
+    fn delete_with_no_selection_is_no_selection() {
+        let (_g, _r, fx) = world();
+        assert_eq!(try_delete(None, false, false, &fx), DeleteOutcome::NoSelection);
+    }
+
+    #[test]
+    fn delete_on_fixed_pin_rejects() {
+        let (g, _r, fx) = world();
+        let pin = first_sensor(&g);
+        assert_eq!(
+            try_delete(Some(Selection::Neuron(pin)), false, false, &fx),
+            DeleteOutcome::RejectedFixedPin
+        );
+    }
+
+    #[test]
+    fn delete_on_free_neuron_returns_delete_neuron() {
+        let (g, _r, fx) = world();
+        let c = empty_near(&g, first_sensor(&g), (3, 0));
+        // try_delete does NOT inspect grid state — it trusts the dispatcher to call
+        // the real op and surface its Err if the neuron is gone. Matches original
+        // handle_delete_key behavior.
+        assert_eq!(
+            try_delete(Some(Selection::Neuron(c)), false, false, &fx),
+            DeleteOutcome::DeleteNeuron { cell: c }
+        );
+    }
+
+    #[test]
+    fn delete_on_edge_selection_returns_delete_edge() {
+        let (_g, _r, fx) = world();
+        let bogus = crate::EdgeId::default();
+        // Same trust model: classifier doesn't care if the edge exists; dispatcher's
+        // `remove_edge(eid)` returns `Option<Edge>` which is None on stale ids.
+        assert_eq!(
+            try_delete(Some(Selection::Edge(bogus)), false, false, &fx),
+            DeleteOutcome::DeleteEdge { eid: bogus }
+        );
     }
 }
