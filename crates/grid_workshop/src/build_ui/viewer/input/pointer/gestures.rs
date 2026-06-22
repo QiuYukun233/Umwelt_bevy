@@ -171,16 +171,14 @@ pub fn try_rack_drop(
 ) -> RackDropOutcome {
     let Some(dest) = dest else { return RackDropOutcome::OffGrid; };
     match grid.get(dest) {
-        CellContents::Neuron(existing) => {
-            match swap_action(existing, armed, fixed.contains(dest)) {
-                SwapAction::RejectFixedPin => RackDropOutcome::RejectedFixedPin { dest },
-                SwapAction::InPlace => RackDropOutcome::SwapInPlace {
-                    dest,
-                    from_kind: existing,
-                    to_kind: armed,
-                },
-            }
-        }
+        CellContents::Neuron(existing) => match try_swap(existing, armed, fixed.contains(dest)) {
+            SwapOutcome::RejectFixedPin => RackDropOutcome::RejectedFixedPin { dest },
+            SwapOutcome::InPlace => RackDropOutcome::SwapInPlace {
+                dest,
+                from_kind: existing,
+                to_kind: armed,
+            },
+        },
         CellContents::Empty => {
             if routes.edge_at_wire_cell(dest).is_some() {
                 RackDropOutcome::OnWire { dest }
@@ -188,6 +186,28 @@ pub fn try_rack_drop(
                 RackDropOutcome::PlaceFree { dest, kind: armed }
             }
         }
+    }
+}
+
+/// Resolved swap decision for a rack-swatch drop on an OCCUPIED cell.
+/// Thin wrapper over `kind_policy::swap_action(old, new, is_fixed_pin)`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SwapOutcome {
+    /// Drop is on a fixed I/O pin — refuse.
+    RejectFixedPin,
+    /// Apply `replace_kind(dest, to_kind)` in place. The dispatcher records history
+    /// and reads `impact.demoted_plastic` for the toast (mirrors original behavior).
+    InPlace,
+}
+
+pub fn try_swap(
+    from_kind: NeuronKind,
+    to_kind: NeuronKind,
+    is_fixed_pin: bool,
+) -> SwapOutcome {
+    match swap_action(from_kind, to_kind, is_fixed_pin) {
+        SwapAction::RejectFixedPin => SwapOutcome::RejectFixedPin,
+        SwapAction::InPlace => SwapOutcome::InPlace,
     }
 }
 
@@ -505,6 +525,38 @@ mod tests {
                 from_kind: NeuronKind::InterExc,
                 to_kind: NeuronKind::InterExc,
             }
+        );
+    }
+
+    #[test]
+    fn try_swap_same_kind_among_free_is_in_place() {
+        assert_eq!(
+            try_swap(NeuronKind::InterExc, NeuronKind::InterExc, false),
+            SwapOutcome::InPlace
+        );
+    }
+
+    #[test]
+    fn try_swap_different_free_kinds_is_in_place() {
+        assert_eq!(
+            try_swap(NeuronKind::InterExc, NeuronKind::InterInh, false),
+            SwapOutcome::InPlace
+        );
+        assert_eq!(
+            try_swap(NeuronKind::Modulator, NeuronKind::InterExc, false),
+            SwapOutcome::InPlace
+        );
+    }
+
+    #[test]
+    fn try_swap_on_fixed_pin_rejects() {
+        assert_eq!(
+            try_swap(NeuronKind::SensorOn, NeuronKind::InterExc, true),
+            SwapOutcome::RejectFixedPin
+        );
+        assert_eq!(
+            try_swap(NeuronKind::Motor, NeuronKind::InterExc, true),
+            SwapOutcome::RejectFixedPin
         );
     }
 }
