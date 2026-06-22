@@ -1939,112 +1939,81 @@ fn ui_inspector(
     mut history: ResMut<History>,
     fixed: Res<FixedPins>,
 ) {
-    // §5.3: empty selection → inspector collapses to 0, returning the space to the 2D
-    // build surface. We simply don't draw the panel when nothing is selected.
-    if edit.selected.is_none() {
+    use grid_workshop::build_ui::viewer::inspector_state::{
+        inspector_state, InspectorState, Movability,
+    };
+
+    let state = inspector_state(edit.selected, &grid.0, &routes.0, &fixed.0);
+    if matches!(state, InspectorState::Collapsed) {
         return;
     }
+
     egui::SidePanel::right("inspector").show(contexts.ctx_mut(), |ui| {
         ui.heading("Inspector");
-        match edit.selected {
-            None => {} // unreachable (early-returned above); keep the arm exhaustive.
-            Some(Selection::Neuron(coord)) => {
-                match grid.0.get(coord) {
-                    CellContents::Neuron(k) if fixed.0.contains(coord) => {
-                        // §5.3: fixed I/O terminal → read-only hardware identity, no fields.
-                        ui.label(format!("Fixed I/O pin · {:?}", k));
-                        let channel = grid_workshop::build_ui::fixture::pin_channel(coord)
-                            .unwrap_or("(unknown channel)");
-                        ui.label(format!("channel: {channel}"));
-                        ui.label(format!("coord: layer {} x {} y {}", coord.layer, coord.x, coord.y));
-                        ui.separator();
-                        ui.label("hardware-bound · not movable / not deletable · no params");
-                    }
-                    CellContents::Neuron(k) => {
-                        // §5.3: free-tissue neuron → kind / movability / incident edges.
-                        ui.label(format!("Neuron {:?}", k));
-                        ui.label(format!("coord: layer {} x {} y {}", coord.layer, coord.x, coord.y));
-                        let incident = routes.0.edges_at_endpoint(coord).len();
-                        ui.label(format!("incident edges: {incident}"));
-                        match movability_reason(&routes.0, coord) {
-                            None => ui.label("movable ✓"),
-                            Some(reason) => ui.label(format!("not movable — {reason}")),
-                        };
-                        ui.separator();
-                        ui.label("read-only params (engine defaults):");
-                        let (tau, g_rebound) = default_display_params(k);
-                        ui.label(format!("tau = {tau}"));
-                        ui.label(format!("g_rebound = {g_rebound}"));
-                        ui.label("(neuron-param authoring deferred to Tier-3)");
-                    }
-                    _ => {
-                        ui.label("neuron no longer exists");
-                        edit.selected = None;
-                    }
-                }
+        match state {
+            InspectorState::Collapsed => {}
+            InspectorState::NeuronGone => {
+                ui.label("neuron no longer exists");
+                edit.selected = None;
             }
-            Some(Selection::Edge(eid)) => {
-                // Extract everything displayed BEFORE any mutable set_* call so the
-                // immutable borrow of routes.0 ends (borrow-check requirement).
-                let info = routes
-                    .0
-                    .get(eid)
-                    .map(|e| (e.plastic, e.thickness_d, e.weight, e.mod_source));
-                match info {
-                    None => {
-                        ui.label("edge no longer exists");
-                        edit.selected = None;
-                    }
-                    Some((plastic, mut d, mut w, mod_source)) => {
-                        ui.label(format!("Edge {:?}", eid));
-                        let (w_lo, w_hi) = if plastic { (0.0, 1.0) } else { (0.1, 1.0) };
-                        let mut changed = false;
-                        // record() on drag_started → one undo entry per drag, not per frame.
-                        let resp_d = ui.add(egui::Slider::new(&mut d, 0.1..=5.0).text("d (um)"));
-                        if resp_d.drag_started() {
-                            history.record(&grid.0, &routes.0);
-                        }
-                        if resp_d.changed() {
-                            let _ = routes.0.set_edge_thickness(eid, d);
-                            changed = true;
-                        }
-                        let resp_w =
-                            ui.add(egui::Slider::new(&mut w, w_lo..=w_hi).text("weight"));
-                        if resp_w.drag_started() {
-                            history.record(&grid.0, &routes.0);
-                        }
-                        if resp_w.changed() {
-                            let _ = routes.0.set_edge_weight(eid, w);
-                            changed = true;
-                        }
-                        ui.separator();
-                        ui.label(format!("plastic: {plastic}  (read-only)"));
-                        ui.label(format!(
-                            "mod_source: {:?}  (read-only)",
-                            mod_source.map(|m| m.coord())
-                        ));
-                        if changed {
-                            sim.recompile(&grid.0, &routes.0);
-                            refresh_cost(&grid.0, &routes.0, &mut cost);
-                        }
-                    }
+            InspectorState::EdgeGone => {
+                ui.label("edge no longer exists");
+                edit.selected = None;
+            }
+            InspectorState::FixedPin { kind, channel, layer, x, y } => {
+                ui.label(format!("Fixed I/O pin · {:?}", kind));
+                ui.label(format!("channel: {channel}"));
+                ui.label(format!("coord: layer {} x {} y {}", layer, x, y));
+                ui.separator();
+                ui.label("hardware-bound · not movable / not deletable · no params");
+            }
+            InspectorState::FreeNeuron {
+                kind, layer, x, y, incident_edge_count, movability, tau, g_rebound,
+            } => {
+                ui.label(format!("Neuron {:?}", kind));
+                ui.label(format!("coord: layer {} x {} y {}", layer, x, y));
+                ui.label(format!("incident edges: {incident_edge_count}"));
+                match movability {
+                    Movability::Movable => ui.label("movable ✓"),
+                    Movability::Blocked(reason) => ui.label(format!("not movable — {reason}")),
+                };
+                ui.separator();
+                ui.label("read-only params (engine defaults):");
+                ui.label(format!("tau = {tau}"));
+                ui.label(format!("g_rebound = {g_rebound}"));
+                ui.label("(neuron-param authoring deferred to Tier-3)");
+            }
+            InspectorState::Edge { eid, plastic, thickness_d, weight, weight_lo, weight_hi, mod_source } => {
+                ui.label(format!("Edge {:?}", eid));
+                let mut d = thickness_d;
+                let mut w = weight;
+                let mut changed = false;
+                let resp_d = ui.add(egui::Slider::new(&mut d, 0.1..=5.0).text("d (um)"));
+                if resp_d.drag_started() {
+                    history.record(&grid.0, &routes.0);
+                }
+                if resp_d.changed() {
+                    let _ = routes.0.set_edge_thickness(eid, d);
+                    changed = true;
+                }
+                let resp_w = ui.add(egui::Slider::new(&mut w, weight_lo..=weight_hi).text("weight"));
+                if resp_w.drag_started() {
+                    history.record(&grid.0, &routes.0);
+                }
+                if resp_w.changed() {
+                    let _ = routes.0.set_edge_weight(eid, w);
+                    changed = true;
+                }
+                ui.separator();
+                ui.label(format!("plastic: {plastic}  (read-only)"));
+                ui.label(format!("mod_source: {:?}  (read-only)", mod_source.map(|m| m.coord())));
+                if changed {
+                    sim.recompile(&grid.0, &routes.0);
+                    refresh_cost(&grid.0, &routes.0, &mut cost);
                 }
             }
         }
     });
-}
-
-/// Display-only: the per-kind defaults `compile()` assigns (constants/eval.rs).
-fn default_display_params(kind: NeuronKind) -> (f32, f32) {
-    use grid_workshop::constants::eval as e;
-    let tau = match kind {
-        NeuronKind::SensorOn => e::DEFAULT_TAU_SENSOR,
-        NeuronKind::InterExc => e::DEFAULT_TAU_INTER_EXC,
-        NeuronKind::InterInh => e::DEFAULT_TAU_INTER_INH,
-        NeuronKind::Modulator => e::DEFAULT_TAU_MOD,
-        NeuronKind::Motor => e::DEFAULT_TAU_MOTOR,
-    };
-    (tau, e::DEFAULT_G_REBOUND)
 }
 
 // ── Camera + light ────────────────────────────────────────────────────────────
