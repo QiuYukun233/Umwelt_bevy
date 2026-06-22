@@ -6,6 +6,7 @@
 //! intended side effect is encoded in the returned variant.
 
 use crate::build_ui::fixture::FixedPinSet;
+use crate::build_ui::kind_policy::{swap_action, SwapAction};
 use crate::build_ui::viewer::state::{movability_reason, EdgeParams, RedrawItem};
 use crate::{CellContents, CellCoord, Grid, NeuronKind, Routes};
 
@@ -138,6 +139,55 @@ pub fn try_delete(
             }
         }
         Some(Selection::Edge(eid)) => DeleteOutcome::DeleteEdge { eid },
+    }
+}
+
+/// What a rack-swatch drop on `dest` means. Mirrors `kind_policy::swap_action`'s
+/// reality: only `InPlace` / `RejectFixedPin` exist as kind-policy decisions;
+/// the `replace_kind` side effect (plastic-edge demotion) is observed *after*
+/// the mutation in the dispatcher, not pre-decided here.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RackDropOutcome {
+    /// `dest` is None — released over egui / off-grid.
+    OffGrid,
+    /// Drop on a fixed I/O pin (cell already holds a fixed pin, or `swap_action`
+    /// said `RejectFixedPin` for an occupied fixed-pin cell).
+    RejectedFixedPin { dest: CellCoord },
+    /// Drop on an empty cell that has a wire running through it — can't paint.
+    OnWire { dest: CellCoord },
+    /// Drop on a free empty cell — place this kind there.
+    PlaceFree { dest: CellCoord, kind: NeuronKind },
+    /// Drop on an existing free neuron — `replace_kind` in place. `from_kind == to_kind`
+    /// is allowed; the dispatcher records history unconditionally (no short-circuit).
+    SwapInPlace { dest: CellCoord, from_kind: NeuronKind, to_kind: NeuronKind },
+}
+
+pub fn try_rack_drop(
+    armed: NeuronKind,
+    dest: Option<CellCoord>,
+    grid: &Grid,
+    routes: &Routes,
+    fixed: &FixedPinSet,
+) -> RackDropOutcome {
+    let Some(dest) = dest else { return RackDropOutcome::OffGrid; };
+    match grid.get(dest) {
+        CellContents::Neuron(existing) => {
+            match swap_action(existing, armed, fixed.contains(dest)) {
+                SwapAction::RejectFixedPin => RackDropOutcome::RejectedFixedPin { dest },
+                SwapAction::InPlace => RackDropOutcome::SwapInPlace {
+                    dest,
+                    from_kind: existing,
+                    to_kind: armed,
+                },
+            }
+        }
+        CellContents::Empty => {
+            if routes.edge_at_wire_cell(dest).is_some() {
+                RackDropOutcome::OnWire { dest }
+            } else {
+                RackDropOutcome::PlaceFree { dest, kind: armed }
+            }
+        }
     }
 }
 
@@ -372,6 +422,89 @@ mod tests {
         assert_eq!(
             try_delete(Some(Selection::Edge(bogus)), false, false, &fx),
             DeleteOutcome::DeleteEdge { eid: bogus }
+        );
+    }
+
+    #[test]
+    fn rack_drop_off_grid_returns_off_grid() {
+        let (g, r, fx) = world();
+        assert_eq!(
+            try_rack_drop(NeuronKind::InterExc, None, &g, &r, &fx),
+            RackDropOutcome::OffGrid
+        );
+    }
+
+    #[test]
+    fn rack_drop_on_fixed_pin_is_rejected() {
+        let (g, r, fx) = world();
+        let pin = first_sensor(&g);
+        assert_eq!(
+            try_rack_drop(NeuronKind::InterExc, Some(pin), &g, &r, &fx),
+            RackDropOutcome::RejectedFixedPin { dest: pin }
+        );
+    }
+
+    #[test]
+    fn rack_drop_on_empty_cell_places_free() {
+        let (g, r, fx) = world();
+        let c = empty_near(&g, first_sensor(&g), (3, 0));
+        assert_eq!(
+            try_rack_drop(NeuronKind::InterInh, Some(c), &g, &r, &fx),
+            RackDropOutcome::PlaceFree { dest: c, kind: NeuronKind::InterInh }
+        );
+    }
+
+    #[test]
+    fn rack_drop_on_wire_cell_rejects() {
+        // Place two free neurons + connect with an edge whose interior cell is
+        // empty-in-grid but wire-occupied. Drop a rack swatch on that wire cell.
+        let (mut g, mut r, fx) = world();
+        let sensor = first_sensor(&g);
+        let a = empty_near(&g, sensor, (3, 0));
+        let b = empty_near(&g, sensor, (5, 0));
+        place(&mut g, &mut r, a, NeuronKind::InterExc);
+        place(&mut g, &mut r, b, NeuronKind::InterInh);
+        let mid = CellCoord::new(a.layer, a.x + 1, a.y);
+        let path = PathTree::from_path(vec![a, mid, b]).unwrap();
+        {
+            let mut ops = EdgeOps::new(&mut g, &mut r);
+            ops.place_edge(path, 1.0, 1.0, false, None).unwrap();
+        }
+        assert!(matches!(g.get(mid), CellContents::Empty), "mid must be empty-in-grid");
+        assert!(r.edge_at_wire_cell(mid).is_some(), "mid must be wire-occupied");
+        assert_eq!(
+            try_rack_drop(NeuronKind::InterExc, Some(mid), &g, &r, &fx),
+            RackDropOutcome::OnWire { dest: mid }
+        );
+    }
+
+    #[test]
+    fn rack_drop_on_free_neuron_is_swap_in_place() {
+        let (mut g, mut r, fx) = world();
+        let c = empty_near(&g, first_sensor(&g), (3, 0));
+        place(&mut g, &mut r, c, NeuronKind::InterExc);
+        assert_eq!(
+            try_rack_drop(NeuronKind::InterInh, Some(c), &g, &r, &fx),
+            RackDropOutcome::SwapInPlace {
+                dest: c,
+                from_kind: NeuronKind::InterExc,
+                to_kind: NeuronKind::InterInh,
+            }
+        );
+    }
+
+    #[test]
+    fn rack_drop_same_kind_on_existing_free_neuron_still_returns_swap_in_place() {
+        let (mut g, mut r, fx) = world();
+        let c = empty_near(&g, first_sensor(&g), (3, 0));
+        place(&mut g, &mut r, c, NeuronKind::InterExc);
+        assert_eq!(
+            try_rack_drop(NeuronKind::InterExc, Some(c), &g, &r, &fx),
+            RackDropOutcome::SwapInPlace {
+                dest: c,
+                from_kind: NeuronKind::InterExc,
+                to_kind: NeuronKind::InterExc,
+            }
         );
     }
 }

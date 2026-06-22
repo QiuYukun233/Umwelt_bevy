@@ -36,7 +36,6 @@ use grid_workshop::eval::{step_eval, EvalState, EvalTopology};
 use grid_workshop::render::{CellEntities, GridRenderPlugin};
 use grid_workshop::build_ui::hit_region::{hit_region, HitRegion, DEFAULT_INNER_FRAC};
 use grid_workshop::build_ui::keymap::{self, Key, KeyAction};
-use grid_workshop::build_ui::kind_policy::{swap_action, SwapAction};
 use grid_workshop::build_ui::viewer::history::{capture, restore, History, SavedCircuit};
 use grid_workshop::build_ui::viewer::state::{
     movability_reason, DividerDrag, EditState, EdgeParams, FixedPins, PendingFit, Pointer,
@@ -893,60 +892,66 @@ fn pointer_interaction(
 
     // ── 2a. Rack swatch drop. egui captures the pointer for the whole swatch drag, so
     //        `over_egui` stays true — resolve on release by the armed flag, not the gate.
-    if let Some(kind) = rack.armed.take() {
+    if let Some(armed) = rack.armed.take() {
+        // (a) Trash-rect short-circuit — preserved verbatim from pre-PR1.
         if let (Some(rs), Some(tr)) = (release_screen, rack.trash_rect) {
             if tr.contains(egui::pos2(rs.x, rs.y)) {
                 info!("[rack] swatch on trash — nothing to delete");
                 return;
             }
         }
-        let Some(cell) = release_cell else {
-            return;
-        };
-        if let CellContents::Neuron(old) = grid.0.get(cell) {
-            match swap_action(old, kind, fixed.0.contains(cell)) {
-                SwapAction::RejectFixedPin => {
-                    warn!("[rack] {:?} is a fixed I/O pin — not overwritable", cell)
-                }
-                SwapAction::InPlace => {
-                    history.record(&grid.0, &routes.0);
-                    let r = {
-                        let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                        ops.replace_kind(cell, kind)
-                    };
-                    match r {
-                        Ok(impact) => {
-                            info!("[rack] {:?} → {:?} @ {:?} (impact {:?})", old, kind, cell, impact);
-                            sim.recompile(&grid.0, &routes.0);
-                            refresh_cost(&grid.0, &routes.0, &mut cost);
-                            // §4.2.1: mod→non-mod demotes its dependent plastic edges to
-                            // fixed — a connected consequence → non-blocking undo-toast.
-                            let demoted = impact.demoted_plastic.len();
-                            if demoted > 0 {
-                                toast.show(format!(
-                                    "{old:?}→{kind:?}: {demoted} plastic edge(s) demoted to fixed — Undo to restore"
-                                ));
-                            }
-                        }
-                        Err(e) => warn!("[rack] replace_kind error: {:?}", e),
+        // (b) Pure classification → side-effect application.
+        use grid_workshop::build_ui::viewer::input::pointer::gestures::{try_rack_drop, RackDropOutcome};
+        let outcome = try_rack_drop(armed, release_cell, &grid.0, &routes.0, &fixed.0);
+        match outcome {
+            RackDropOutcome::OffGrid => return,
+            RackDropOutcome::RejectedFixedPin { dest } => {
+                warn!("[rack] {:?} is a fixed I/O pin — not overwritable", dest);
+            }
+            RackDropOutcome::OnWire { dest } => {
+                warn!("[rack] {:?} has a wire — can't place there", dest);
+            }
+            RackDropOutcome::PlaceFree { dest, kind } => {
+                history.record(&grid.0, &routes.0);
+                let r = {
+                    let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                    ops.place_neuron(dest, kind)
+                };
+                match r {
+                    Ok(_) => {
+                        info!("[rack] placed {:?} @ {:?}", kind, dest);
+                        sim.recompile(&grid.0, &routes.0);
+                        refresh_cost(&grid.0, &routes.0, &mut cost);
                     }
+                    Err(e) => warn!("[rack] place error @ {:?}: {:?}", dest, e),
                 }
             }
-        } else if routes.0.edge_at_wire_cell(cell).is_some() {
-            warn!("[rack] {:?} has a wire — can't place there", cell);
-        } else {
-            history.record(&grid.0, &routes.0);
-            let r = {
-                let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
-                ops.place_neuron(cell, kind)
-            };
-            match r {
-                Ok(_) => {
-                    info!("[rack] placed {:?} @ {:?}", kind, cell);
-                    sim.recompile(&grid.0, &routes.0);
-                    refresh_cost(&grid.0, &routes.0, &mut cost);
+            RackDropOutcome::SwapInPlace { dest, from_kind: old, to_kind: kind } => {
+                // Match original eval_viewer.rs:1226-1254 verbatim: unconditionally
+                // record history + invoke replace_kind. Same-kind is idempotent at
+                // the engine level (replace_kind is a no-op for matching kinds);
+                // we keep the undo entry so user behavior is unchanged.
+                history.record(&grid.0, &routes.0);
+                let r = {
+                    let mut ops = EdgeOps::new(&mut grid.0, &mut routes.0);
+                    ops.replace_kind(dest, kind)
+                };
+                match r {
+                    Ok(impact) => {
+                        info!("[rack] {:?} → {:?} @ {:?} (impact {:?})", old, kind, dest, impact);
+                        sim.recompile(&grid.0, &routes.0);
+                        refresh_cost(&grid.0, &routes.0, &mut cost);
+                        // §4.2.1: mod→non-mod demotes its dependent plastic edges to
+                        // fixed — a connected consequence → non-blocking undo-toast.
+                        let demoted = impact.demoted_plastic.len();
+                        if demoted > 0 {
+                            toast.show(format!(
+                                "{old:?}→{kind:?}: {demoted} plastic edge(s) demoted to fixed — Undo to restore"
+                            ));
+                        }
+                    }
+                    Err(e) => warn!("[rack] replace_kind error: {:?}", e),
                 }
-                Err(e) => warn!("[rack] place error @ {:?}: {:?}", cell, e),
             }
         }
         return;
