@@ -132,17 +132,23 @@ mod tests {
 
     /// First sensor pin coord (whole-ant fixture guarantees ≥1 sensor).
     fn first_sensor(grid: &Grid) -> CellCoord {
-        grid.occupied_cells()
-            .find(|(_, ct)| matches!(ct, CellContents::Neuron(NeuronKind::SensorOn)))
+        let mut cs: Vec<CellCoord> = grid
+            .occupied_cells()
+            .filter(|(_, ct)| matches!(ct, CellContents::Neuron(NeuronKind::SensorOn)))
             .map(|(c, _)| c)
-            .expect("whole-ant has sensors")
+            .collect();
+        cs.sort_by_key(|c| (c.layer, c.x, c.y));
+        cs.into_iter().next().expect("whole-ant has sensors")
     }
 
     fn first_motor(grid: &Grid) -> CellCoord {
-        grid.occupied_cells()
-            .find(|(_, ct)| matches!(ct, CellContents::Neuron(NeuronKind::Motor)))
+        let mut cs: Vec<CellCoord> = grid
+            .occupied_cells()
+            .filter(|(_, ct)| matches!(ct, CellContents::Neuron(NeuronKind::Motor)))
             .map(|(c, _)| c)
-            .expect("whole-ant has motors")
+            .collect();
+        cs.sort_by_key(|c| (c.layer, c.x, c.y));
+        cs.into_iter().next().expect("whole-ant has motors")
     }
 
     /// Deterministic offset from `near`. Asserts the target is empty so a test
