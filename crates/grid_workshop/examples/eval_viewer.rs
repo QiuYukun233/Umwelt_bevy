@@ -41,11 +41,11 @@ use grid_workshop::build_ui::viewer::state::{
     movability_reason, DividerDrag, EditState, EdgeParams, FixedPins, PendingFit, Pointer,
     Press, PressTarget, RedrawItem, RouteContext, Routing, Selection, Split, DRAG_PX,
 };
+use grid_workshop::build_ui::viewer::history::{capture, restore, History, SavedCircuit};
 use grid_workshop::{
-    CellContents, CellCoord, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathEndpoint,
-    PathTree, Routes, RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
+    CellContents, CellCoord, EdgeOps, Grid, GridPlugin, GridRes, NeuronKind, PathTree, Routes,
+    RoutesPlugin, RoutesRes, CELL_PITCH, LAYER_PITCH,
 };
-use serde::{Deserialize, Serialize};
 
 // ── Gizmo config groups ───────────────────────────────────────────────────────
 
@@ -160,55 +160,6 @@ struct TwoDCamera;
 #[derive(Component)]
 struct ThreeDCamera;
 
-// ── Save / undo DTO (example-owned; engine types get no serde derive) ──────────
-
-/// A rough, unversioned snapshot of the whole circuit as primitives. Used for BOTH
-/// the serde save file AND the undo/redo stacks. Restored by replaying through
-/// `EdgeOps`, so the renderer (an occupancy reconciler) and `Sim` resync for free
-/// and the load is validated by the same `place_*` path the tools use.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
-struct SavedCircuit {
-    neurons: Vec<SavedNeuron>,
-    edges: Vec<SavedEdge>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-struct SavedNeuron {
-    layer: i32,
-    x: i32,
-    y: i32,
-    kind: String,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-struct SavedEdge {
-    /// Cell path as [layer, x, y] per cell.
-    path: Vec<[i32; 3]>,
-    d: f32,
-    weight: f32,
-    plastic: bool,
-    mod_source: Option<[i32; 3]>,
-}
-
-/// Snapshot history. Cheap (circuits are tens of cells); a full DTO per edit.
-#[derive(Resource, Default)]
-struct History {
-    undo: Vec<SavedCircuit>,
-    redo: Vec<SavedCircuit>,
-}
-
-impl History {
-    /// Record the pre-edit state. Call right before a mutation that should be
-    /// undoable; clears the redo stack (new branch).
-    fn record(&mut self, grid: &Grid, routes: &Routes) {
-        self.undo.push(capture(grid, routes));
-        self.redo.clear();
-        if self.undo.len() > 100 {
-            self.undo.remove(0); // bound memory; rough
-        }
-    }
-}
-
 /// A transient, NON-BLOCKING notification (§4.2.1): an edit with connected consequences
 /// (cascade-delete tearing N edges, mod→non-mod kind demotion dropping plastic edges)
 /// pops one of these — never a modal confirm. Carries an Undo affordance and ages out on
@@ -304,105 +255,6 @@ fn apply_redo(
 }
 
 const SAVE_PATH: &str = "eval_viewer_save.json";
-
-fn kind_to_str(k: NeuronKind) -> &'static str {
-    match k {
-        NeuronKind::SensorOn => "sensor_on",
-        NeuronKind::InterExc => "inter_exc",
-        NeuronKind::InterInh => "inter_inh",
-        NeuronKind::Modulator => "modulator",
-        NeuronKind::Motor => "motor",
-    }
-}
-
-fn str_to_kind(s: &str) -> Option<NeuronKind> {
-    Some(match s {
-        "sensor_on" => NeuronKind::SensorOn,
-        "inter_exc" => NeuronKind::InterExc,
-        "inter_inh" => NeuronKind::InterInh,
-        "modulator" => NeuronKind::Modulator,
-        "motor" => NeuronKind::Motor,
-        _ => return None,
-    })
-}
-
-/// Snapshot the grid + routes into the primitive DTO.
-fn capture(grid: &Grid, routes: &Routes) -> SavedCircuit {
-    let neurons = grid
-        .occupied_cells()
-        .filter_map(|(c, ct)| match ct {
-            CellContents::Neuron(k) => Some(SavedNeuron {
-                layer: c.layer,
-                x: c.x,
-                y: c.y,
-                kind: kind_to_str(k).into(),
-            }),
-            _ => None,
-        })
-        .collect();
-    let edges = routes
-        .edges()
-        .map(|(_id, e)| SavedEdge {
-            path: e.tree.cells().iter().map(|c| [c.layer, c.x, c.y]).collect(),
-            d: e.thickness_d,
-            weight: e.weight,
-            plastic: e.plastic,
-            mod_source: e.mod_source.map(|m| {
-                let c = m.coord();
-                [c.layer, c.x, c.y]
-            }),
-        })
-        .collect();
-    SavedCircuit { neurons, edges }
-}
-
-/// Replace the live grid + routes with `saved`, replaying through `EdgeOps`. Removes
-/// all current neurons (cascades their edges), then re-places all neurons, then all
-/// edges. Order (neurons before edges) is required; HashMap order is harmless since
-/// a valid layout has non-contending cells.
-fn restore(saved: &SavedCircuit, grid: &mut Grid, routes: &mut Routes) {
-    let existing: Vec<CellCoord> = grid
-        .occupied_cells()
-        .filter_map(|(c, ct)| matches!(ct, CellContents::Neuron(_)).then_some(c))
-        .collect();
-    {
-        let mut ops = EdgeOps::new(grid, routes);
-        for c in existing {
-            let _ = ops.remove_neuron(c);
-        }
-    }
-    {
-        let mut ops = EdgeOps::new(grid, routes);
-        for n in &saved.neurons {
-            match str_to_kind(&n.kind) {
-                Some(kind) => {
-                    if let Err(e) = ops.place_neuron(CellCoord::new(n.layer, n.x, n.y), kind) {
-                        warn!("[restore] place_neuron {:?} failed: {:?}", n, e);
-                    }
-                }
-                None => warn!("[restore] unknown kind {:?}", n.kind),
-            }
-        }
-    }
-    {
-        let mut ops = EdgeOps::new(grid, routes);
-        for e in &saved.edges {
-            let cells: Vec<CellCoord> =
-                e.path.iter().map(|p| CellCoord::new(p[0], p[1], p[2])).collect();
-            match PathTree::from_path(cells) {
-                Ok(tree) => {
-                    let ms = e
-                        .mod_source
-                        .map(|m| PathEndpoint(CellCoord::new(m[0], m[1], m[2])));
-                    if let Err(err) = ops.place_edge(tree, e.d, e.weight, e.plastic, ms) {
-                        warn!("[restore] place_edge failed: {:?}", err);
-                    }
-                }
-                Err(err) => warn!("[restore] bad path {:?}: {:?}", e.path, err),
-            }
-        }
-    }
-}
 
 fn save_to_file(grid: &Grid, routes: &Routes) {
     let sc = capture(grid, routes);
